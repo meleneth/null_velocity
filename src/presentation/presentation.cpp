@@ -1,6 +1,15 @@
 #include "null_velocity/presentation.hpp"
 
-#include <SDL3/SDL.h>
+#include "null_velocity/native_display.hpp"
+#include "null_velocity/world_mesh.hpp"
+#include <parallax/canvas.hpp>
+#include <SDL3/SDL_init.h>
+#include <SDL3/SDL_video.h>
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_audio.h>
+#include <SDL3/SDL_gamepad.h>
+#include <SDL3/SDL_keyboard.h>
+#include <SDL3/SDL_error.h>
 #include <algorithm>
 #include <bit>
 #include <array>
@@ -16,21 +25,13 @@ namespace presentation {
 namespace {
 using simulation::Vec3;
 using simulation::dot;
-using Color = SDL_FColor;
+using Color = WorldColor;
 
 Vec3 cross(Vec3 a, Vec3 b) {
   return {a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x};
 }
 Vec3 normal(Vec3 v) { return v * (1.0 / std::sqrt(dot(v,v))); }
 
-struct Camera {
-  Vec3 eye, right, up, forward;
-  double width, height, focal;
-  Vec3 to_view(Vec3 p) const {
-    const Vec3 d = p-eye;
-    return {dot(d,right),dot(d,up),dot(d,forward)};
-  }
-};
 
 constexpr Color road_dark{0.075F,0.105F,0.14F,1.0F};
 constexpr Color road_light{0.11F,0.15F,0.20F,1.0F};
@@ -56,52 +57,8 @@ Palette palette(simulation::Theme theme) {
   return {road_dark,road_light,side,cyan,8,13,26};
 }
 
-// All opaque triangles retain painter order, but are sent in one SDL geometry batch.
-struct MeshBatch {
-  std::vector<SDL_Vertex> vertices;
-  std::vector<int> indices;
-  MeshBatch() {
-    vertices.reserve(16000);
-    indices.reserve(24000);
-  }
-  void draw(SDL_Renderer* renderer) const {
-    if (!indices.empty()) {
-      SDL_RenderGeometry(renderer,nullptr,vertices.data(),static_cast<int>(vertices.size()),
-                         indices.data(),static_cast<int>(indices.size()));
-    }
-  }
-};
-
-// Clip polygons against the camera near plane before perspective projection.
-void polygon(MeshBatch& batch, const Camera& camera, Color color,
-             std::initializer_list<Vec3> world) {
-  constexpr double near = 0.8;
-  // A convex quad clipped against one plane has at most five vertices.
-  std::array<Vec3,6> clipped{};
-  std::size_t count{};
-  Vec3 previous = camera.to_view(*(world.end()-1));
-  for (const auto p : world) {
-    const Vec3 current = camera.to_view(p);
-    if ((previous.z >= near) != (current.z >= near)) {
-      const double t = (near-previous.z)/(current.z-previous.z);
-      clipped[count++] = previous+(current-previous)*t;
-    }
-    if (current.z >= near) { clipped[count++] = current; }
-    previous = current;
-  }
-  if (count < 3) { return; }
-  const int base = static_cast<int>(batch.vertices.size());
-  for (std::size_t i=0;i<count;++i) {
-    const auto p = clipped[i];
-    const auto x = static_cast<float>(camera.width*0.5+camera.focal*p.x/p.z);
-    const auto y = static_cast<float>(camera.height*0.47-camera.focal*p.y/p.z);
-    batch.vertices.push_back({{x,y},color,{0.0F,0.0F}});
-  }
-  for (std::size_t i=1; i+1<count; ++i) {
-    batch.indices.push_back(base);
-    batch.indices.push_back(base+static_cast<int>(i));
-    batch.indices.push_back(base+static_cast<int>(i+1));
-  }
+void polygon(MeshBatch& batch,const Camera&,Color color,std::initializer_list<Vec3> world) {
+  batch.polygon(color,world);
 }
 
 void strip_v(MeshBatch& batch,const Camera& camera,Color color,
@@ -165,6 +122,7 @@ void draw_effect(MeshBatch& batch,const Camera& camera,const simulation::Course&
   const bool blast=effect.kind==simulation::EffectKind::blast || effect.kind==simulation::EffectKind::impact;
   const Color color=blast ? Color{1.0F,0.51F,0.15F,1.0F} :
     (effect.kind==simulation::EffectKind::repair ? cyan : boost_color);
+  batch.light(center,color,static_cast<float>((1.0-age/.85)*18.0),6.0F);
   const double radius=(blast?1.0:0.7)+age*(blast?12.0:8.0);
   ring(batch,camera,center,camera.right,camera.up,radius,std::max(0.08,0.45-age*0.38),color);
   ring(batch,camera,center,camera.right,camera.up,radius*0.64,0.17,{1.0F,0.95F,0.68F,1.0F},16);
@@ -217,10 +175,10 @@ void feature(MeshBatch& batch, const Camera& camera,
     for(const Vec3 axis:{spin,cross_axis}) {
       polygon(batch,camera,target_color,{center+up_axis*radius,center+axis*radius,
         center-up_axis*radius,center-axis*radius});
-      polygon(batch,camera,road_dark,{center+up_axis*(radius*0.70),center+axis*(radius*0.70),
-        center-up_axis*(radius*0.70),center-axis*(radius*0.70)});
-      polygon(batch,camera,{1.0F,0.85F,0.98F,1.0F},{center+up_axis*(radius*0.42),center+axis*(radius*0.42),
-        center-up_axis*(radius*0.42),center-axis*(radius*0.42)});
+      polygon(batch,camera,road_dark,{(center-camera.forward*0.02)+up_axis*(radius*0.70),(center-camera.forward*0.02)+axis*(radius*0.70),
+        (center-camera.forward*0.02)-up_axis*(radius*0.70),(center-camera.forward*0.02)-axis*(radius*0.70)});
+      polygon(batch,camera,{1.0F,0.85F,0.98F,1.0F},{(center-camera.forward*0.04)+up_axis*(radius*0.42),(center-camera.forward*0.04)+axis*(radius*0.42),
+        (center-camera.forward*0.04)-up_axis*(radius*0.42),(center-camera.forward*0.04)-axis*(radius*0.42)});
     }
     ring(batch,camera,center,camera.right,camera.up,radius*(1.18+0.08*std::sin(animation*7.0)),0.10,target_color,16);
   } else {
@@ -278,6 +236,7 @@ void ship_part(MeshBatch& batch,const Camera& camera,const ShipPose& pose,int pa
 void exhaust(MeshBatch& batch,const Camera& camera,const ShipPose& pose,
              double lateral,double z,double length,double animation,Color color) {
   const Vec3 nozzle=pose.at(lateral,0.54,z);
+  batch.light(nozzle,color,5.0F,4.0F);
   const double pulse=0.88+0.12*std::sin(animation*43.0+lateral*12.0);
   const Vec3 end=nozzle-pose.forward*(length*pulse);
   const Vec3 x=pose.right*0.28,y=pose.up*0.20;
@@ -351,18 +310,18 @@ void other_vehicle(MeshBatch& batch,const Camera& camera,const ShipPose& pose,
   }
 }
 
-void hud_rect(SDL_Renderer* renderer,float x,float y,float w,float h,
+void hud_rect(parallax::Canvas* renderer,float x,float y,float w,float h,
               Uint8 r,Uint8 g,Uint8 b) {
-  SDL_SetRenderDrawColor(renderer,r,g,b,255);
+  renderer->color(r,g,b,255);
   const SDL_FRect rect{x,y,w,h};
-  SDL_RenderFillRect(renderer,&rect);
+  renderer->rect(rect.x,rect.y,rect.w,rect.h);
 }
-void hud_text(SDL_Renderer* renderer,float x,float y,const char* value,
+void hud_text(parallax::Canvas* renderer,float x,float y,const char* value,
               Uint8 r=225,Uint8 g=243,Uint8 b=250) {
-  SDL_SetRenderDrawColor(renderer,r,g,b,255);
-  SDL_RenderDebugText(renderer,x,y,value);
+  renderer->color(r,g,b,255);
+  renderer->text(x,y,value);
 }
-void centered_text(SDL_Renderer* renderer,float x,float y,float width,
+void centered_text(parallax::Canvas* renderer,float x,float y,float width,
                    std::string value,Uint8 r=225,Uint8 g=243,Uint8 b=250) {
   const auto max_chars=static_cast<std::size_t>(std::max(0.0F,width/8.0F));
   if (value.size()>max_chars) { value.resize(max_chars); }
@@ -400,7 +359,7 @@ constexpr LedGlyph clock_icon{".###.","#...#","#.#.#","#.###","#...#","#...#",".
 constexpr LedGlyph boost_icon{"...#.","..#..",".#...","#####","...#.","..#..",".#..."};
 constexpr LedGlyph repair_icon{"..#..","..#..","..#..","#####","..#..","..#..","..#.."};
 constexpr LedGlyph target_icon{"..#..",".###.","#...#","##.##","#...#",".###.","..#.."};
-void led_glyph(SDL_Renderer* renderer,const LedGlyph& glyph,float x,float y,
+void led_glyph(parallax::Canvas* renderer,const LedGlyph& glyph,float x,float y,
                float pitch,bool mirror,Color color,float brightness) {
   const auto channel=[brightness](float value) {
     return static_cast<Uint8>(std::clamp(value*brightness,0.0F,1.0F)*255.0F);
@@ -437,7 +396,7 @@ ForkBenefit fork_benefit(const simulation::Route& route,const simulation::Route&
   if (targets>target_count(alternative)) { return {&target_icon,std::to_string(targets)+" TARGET"}; }
   return {&clock_icon,std::to_string(length)+"M LEG"};
 }
-void fork_indicator(SDL_Renderer* renderer,const simulation::Route& route,
+void fork_indicator(parallax::Canvas* renderer,const simulation::Route& route,
                     const simulation::Route& alternative,float x,float y,bool left_side,
                     bool highlighted,double animation) {
   const Color color=left_side ? orange : cyan;
@@ -454,7 +413,7 @@ void fork_indicator(SDL_Renderer* renderer,const simulation::Route& route,
   led_glyph(renderer,*benefit.icon,x,y+26.0F,2.0F,false,color,1.0F);
   hud_text(renderer,x+14.0F,y+29.0F,benefit.label.c_str(),225,243,250);
 }
-void fork_hud(SDL_Renderer* renderer,const simulation::Course& course,const simulation::State& state,
+void fork_hud(parallax::Canvas* renderer,const simulation::Course& course,const simulation::State& state,
               float screen_width) {
   const auto& route=course.route(state.route_id);
   const int remaining=route.track.length_mm()-state.distance_mm;
@@ -475,15 +434,15 @@ void fork_hud(SDL_Renderer* renderer,const simulation::Course& course,const simu
 
 Display::Display() {
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { throw std::runtime_error(SDL_GetError()); }
-  if (!SDL_CreateWindowAndRenderer("Velocity Null",1280,720,SDL_WINDOW_RESIZABLE,&window_,&renderer_)) {
+  window_=SDL_CreateWindow("Velocity Null",1280,720,SDL_WINDOW_VULKAN|SDL_WINDOW_RESIZABLE);
+  if(!window_) {
     const std::runtime_error error(SDL_GetError());
-    if (renderer_) { SDL_DestroyRenderer(renderer_); }
-    if (window_) { SDL_DestroyWindow(window_); }
     SDL_Quit();
     throw error;
   }
   fullscreen_=SDL_SetWindowFullscreen(window_,true);
-  SDL_SetRenderVSync(renderer_,1);
+  try { native_=std::make_unique<NativeDisplay>(window_); }
+  catch (...) { SDL_DestroyWindow(window_); SDL_Quit(); throw; }
   connect_gamepad();
   if (SDL_InitSubSystem(SDL_INIT_AUDIO)) {
     SDL_AudioSpec spec{SDL_AUDIO_F32,1,48000};
@@ -494,7 +453,7 @@ Display::Display() {
 Display::~Display() {
   if (audio_) { SDL_DestroyAudioStream(audio_); }
   if (gamepad_) { SDL_CloseGamepad(gamepad_); }
-  SDL_DestroyRenderer(renderer_);
+  native_.reset();
   SDL_DestroyWindow(window_);
   SDL_Quit();
 }
@@ -642,7 +601,7 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
   const double distance_mm=position.distance_mm;
   const double lateral_mm=position.lateral_mm;
   int width{}, height{};
-  if (!SDL_GetRenderOutputSize(renderer_,&width,&height) || width <= 0 || height <= 0) { return; }
+  if (!SDL_GetWindowSizeInPixels(window_,&width,&height) || width <= 0 || height <= 0) { return; }
   const auto frame = track.sample(distance_mm);
   const double lateral = lateral_mm/1000.0;
   const double closure = std::clamp(frame.sweep_radians/3.141592653589793,0.0,1.0);
@@ -665,14 +624,15 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
                       static_cast<double>(height),static_cast<double>(height)*0.90};
 
   const auto zone=palette(active.theme);
-  SDL_SetRenderDrawColor(renderer_,zone.sky_r,zone.sky_g,zone.sky_b,255);
-  SDL_RenderClear(renderer_);
   const float w = static_cast<float>(width);
   const float h = static_cast<float>(height);
+  parallax::Canvas canvas(w,h);
+  canvas.color(zone.sky_r,zone.sky_g,zone.sky_b,255);
+  canvas.rect(0.0F,0.0F,w,h);
   for (int i=0;i<12;++i) {
-    SDL_SetRenderDrawColor(renderer_,static_cast<Uint8>(zone.sky_r+i),static_cast<Uint8>(zone.sky_g+8+i*2),static_cast<Uint8>(zone.sky_b+12+i*2),255);
+    canvas.color(static_cast<Uint8>(zone.sky_r+i),static_cast<Uint8>(zone.sky_g+8+i*2),static_cast<Uint8>(zone.sky_b+12+i*2),255);
     const SDL_FRect band{0.0F,h*0.45F+h*0.55F*static_cast<float>(i)/12.0F,w,h*0.55F/12.0F+1.0F};
-    SDL_RenderFillRect(renderer_,&band);
+    canvas.rect(band.x,band.y,band.w,band.h);
   }
 
   // A distant industrial silhouette and animated slatted atmospheric lights give open sectors depth.
@@ -683,19 +643,20 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     const float tower_h=h*(0.025F+0.012F*static_cast<float>((i*13)%11));
     const float tower_w=w*(0.012F+0.006F*static_cast<float>(i%3));
     const SDL_FRect tower{x,h*0.53F-tower_h,tower_w,tower_h};
-    SDL_SetRenderDrawColor(renderer_,static_cast<Uint8>(zone.sky_r/2),static_cast<Uint8>(zone.sky_g/2),
+    canvas.color(static_cast<Uint8>(zone.sky_r/2),static_cast<Uint8>(zone.sky_g/2),
                            static_cast<Uint8>(zone.sky_b/2),255);
-    SDL_RenderFillRect(renderer_,&tower);
+    canvas.rect(tower.x,tower.y,tower.w,tower.h);
     if(std::sin(animation*1.5+i)>0.3) {
       const SDL_FRect lamp{x+tower_w*0.43F,tower.y+3.0F,3.0F,3.0F};
-      SDL_SetRenderDrawColor(renderer_,180,211,228,255);
-      SDL_RenderFillRect(renderer_,&lamp);
+      canvas.color(180,211,228,255);
+      canvas.rect(lamp.x,lamp.y,lamp.w,lamp.h);
     }
   }
 
+  const auto background_count=static_cast<std::uint32_t>(canvas.vertices().size());
   MeshBatch batch;
   constexpr int spacing=4000;
-  struct Patch { const simulation::Route* route; int start,end; double depth; };
+  struct Patch { const simulation::Route* route; int start,end; };
   std::vector<Patch> patches;
   const int total=active.start_mm+static_cast<int>(distance_mm);
   for(const auto& route:course.routes()) {
@@ -706,14 +667,9 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     const int last=std::min(route.track.length_mm(),((far+spacing-1)/spacing)*spacing);
     for(int start=first;start<last;start+=spacing) {
       const int end=std::min(start+spacing,last);
-      const auto middle=route.track.sample(static_cast<double>(start+end)*0.5);
-      patches.push_back({&route,start,end,dot(middle.center-camera.eye,camera.forward)});
+      patches.push_back({&route,start,end});
     }
   }
-  // Stable far-to-near ordering across the diverging roads as well as within each road.
-  std::stable_sort(patches.begin(),patches.end(),[](const Patch& a,const Patch& b) {
-    return a.depth>b.depth;
-  });
   for(const auto& patch:patches) {
     const auto& road=patch.route->track;
     const int start=patch.start,end=patch.end;
@@ -770,7 +726,7 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     }
   }
 
-  struct FeatureDraw { const simulation::Route* route; const simulation::Feature* item; double depth; };
+  struct FeatureDraw { const simulation::Route* route; const simulation::Feature* item; };
   std::vector<FeatureDraw> visible_features;
   for(const auto& route:course.routes()) {
     int feature_index=0;
@@ -778,13 +734,9 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
       const int id=route.feature_offset+feature_index++;
       const int relative=route.start_mm+item.distance_mm-total;
       if(state.feature_destroyed(id) || relative<-16000 || relative>420000) { continue; }
-      const auto f=route.track.sample(static_cast<double>(item.distance_mm));
-      visible_features.push_back({&route,&item,dot(f.center-camera.eye,camera.forward)});
+      visible_features.push_back({&route,&item});
     }
   }
-  std::stable_sort(visible_features.begin(),visible_features.end(),[](const FeatureDraw& a,const FeatureDraw& b) {
-    return a.depth>b.depth;
-  });
   for(const auto& item:visible_features) { feature(batch,camera,item.route->track,*item.item,animation); }
 
   if (state.timed) {
@@ -811,7 +763,7 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     }
   }
 
-  struct VehicleDraw { const simulation::VehicleSpec* spec; ShipPose pose; double depth; };
+  struct VehicleDraw { const simulation::VehicleSpec* spec; ShipPose pose; };
   std::vector<VehicleDraw> moving;
   for(const auto& route:course.routes()) {
     for(std::size_t i=0;i<route.vehicles.size();++i) {
@@ -822,7 +774,7 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
       auto pose=ship_pose(route.track.sample(static_cast<double>(actor.distance_mm)),
                                 static_cast<double>(actor.lateral_mm)/1000.0);
       pose.origin=pose.origin+pose.up*(0.20+0.17*std::sin(animation*5.0+static_cast<double>(i)));
-      moving.push_back({&route.vehicles[i],pose,dot(pose.origin-camera.eye,camera.forward)});
+      moving.push_back({&route.vehicles[i],pose});
       if (&route==&active && actor.warning_ticks>0) {
         const double aim_x=static_cast<double>(actor.aim_lateral_mm)/1000.0;
         const Color warning=actor.warning_ticks<18 ? orange : Color{0.8F,0.35F,0.06F,1.0F};
@@ -835,9 +787,7 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
       }
     }
   }
-  std::stable_sort(moving.begin(),moving.end(),[](const VehicleDraw& a,const VehicleDraw& b) {
-    return a.depth>b.depth;
-  });
+  batch.surface=Surface::vehicle;
   for(const auto& vehicle:moving) { other_vehicle(batch,camera,vehicle.pose,*vehicle.spec,animation); }
 
   if (state.beam_ticks>0 && state.route_id==position.route_id &&
@@ -890,41 +840,41 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
               static_cast<double>(state.speed_mm_per_tick),state.boost_ticks>0);
   if(state.beam_ticks>0) {
     const Vec3 muzzle=pose.at(0.0,0.75,2.2);
+    batch.light(muzzle,cyan,12.0F,6.0F);
     ring(batch,camera,muzzle,camera.right,camera.up,0.75,0.24,cyan,12);
     spark(batch,camera,muzzle,0.42,{0.96F,1.0F,1.0F,1.0F});
   }
 
-  batch.draw(renderer_);
   if(state.boost_ticks>0) {
-    SDL_SetRenderDrawColor(renderer_,104,245,169,255);
+    canvas.color(104,245,169,255);
     for(int i=0;i<18;++i) {
       const double p=std::fmod(animation*2.2+static_cast<double>(i)/18.0,1.0);
       const double angle=static_cast<double>(i)*2.399963;
       const float dx=static_cast<float>(std::cos(angle))*w*0.60F;
       const float dy=static_cast<float>(std::sin(angle))*h*0.60F;
       const float f=static_cast<float>(p);
-      SDL_RenderLine(renderer_,w*0.5F+dx*f,h*0.47F+dy*f,
+      canvas.line(w*0.5F+dx*f,h*0.47F+dy*f,
                      w*0.5F+dx*(f+0.10F),h*0.47F+dy*(f+0.10F));
     }
   }
-  SDL_SetRenderDrawColor(renderer_,225,243,250,255);
-  SDL_SetRenderScale(renderer_,2.0F,2.0F);
+  canvas.color(225,243,250,255);
+  canvas.scale(2.0F);
   std::array<char,128> line{};
   const auto& current_route=course.route(state.route_id);
   std::snprintf(line.data(),line.size(),"VELOCITY NULL / %.*s",
     static_cast<int>(current_route.name.size()),current_route.name.data());
-  SDL_RenderDebugText(renderer_,12.0F,12.0F,line.data());
+  canvas.text(12.0F,12.0F,line.data());
   const double kmh = static_cast<double>(state.speed_mm_per_tick)*0.432;
   std::snprintf(line.data(),line.size(),"%03.0f KM/H  |  %04d M TOTAL  |  %03d M TO %s",kmh,
                 state.total_distance_mm/1000,(current_route.track.length_mm()-state.distance_mm)/1000,
                 current_route.fork() ? "FORK" : "FINISH");
-  SDL_RenderDebugText(renderer_,12.0F,26.0F,line.data());
+  canvas.text(12.0F,26.0F,line.data());
   std::snprintf(line.data(),line.size(),"BOOST %d  |  IMPACTS %d  |  %05.1f S",
                 state.boosts,state.impacts,static_cast<double>(state.elapsed_ticks)/simulation::tick_rate);
-  SDL_RenderDebugText(renderer_,12.0F,40.0F,line.data());
+  canvas.text(12.0F,40.0F,line.data());
   std::snprintf(line.data(),line.size(),"SCORE %06d  |  COMBO X%d  |  HITS %d",
                 state.score,std::max(1,state.combo),state.hits);
-  hud_text(renderer_,12.0F,54.0F,line.data(),255,225,135);
+  hud_text(&canvas,12.0F,54.0F,line.data(),255,225,135);
   if (state.phase==simulation::Phase::racing) {
     const auto contact=simulation::pulse_contact(current_route,state);
     const bool traffic=contact.kind==simulation::ContactKind::traffic;
@@ -932,23 +882,23 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
                     contact.kind==simulation::ContactKind::feature;
     const std::string status=traffic ? "INVULNERABLE TRAFFIC - DODGE" :
       (lock ? "TARGET IN RANGE / FIRE" : (state.fire_cooldown>0 ? "PULSE RECHARGING" : "PULSE READY / 80 M RANGE"));
-    centered_text(renderer_,0.0F,h*0.5F-32.0F,w*0.5F,status,
+    centered_text(&canvas,0.0F,h*0.5F-32.0F,w*0.5F,status,
                   (traffic||lock) ? 255 : 115,(traffic||lock) ? 162 : 225,(traffic||lock) ? 64 : 245);
   }
   const float logical_width=w*0.5F;
   if (logical_width>=540.0F) {
     const float x=logical_width-152.0F;
     std::snprintf(line.data(),line.size(),"SHIELD %03d",state.shield);
-    hud_text(renderer_,x,12.0F,line.data(),94,222,255);
-    hud_rect(renderer_,x,24.0F,140.0F,4.0F,20,39,51);
-    hud_rect(renderer_,x,24.0F,140.0F*static_cast<float>(state.shield)/100.0F,4.0F,94,222,255);
+    hud_text(&canvas,x,12.0F,line.data(),94,222,255);
+    hud_rect(&canvas,x,24.0F,140.0F,4.0F,20,39,51);
+    hud_rect(&canvas,x,24.0F,140.0F*static_cast<float>(state.shield)/100.0F,4.0F,94,222,255);
     std::snprintf(line.data(),line.size(),"HULL %03d / %d PARTS",state.hull,std::popcount(state.parts));
-    hud_text(renderer_,x,34.0F,line.data(),255,181,110);
-    hud_rect(renderer_,x,46.0F,140.0F,4.0F,53,28,23);
-    hud_rect(renderer_,x,46.0F,140.0F*static_cast<float>(state.hull)/100.0F,4.0F,255,181,110);
+    hud_text(&canvas,x,34.0F,line.data(),255,181,110);
+    hud_rect(&canvas,x,46.0F,140.0F,4.0F,53,28,23);
+    hud_rect(&canvas,x,46.0F,140.0F*static_cast<float>(state.hull)/100.0F,4.0F,255,181,110);
   } else {
     std::snprintf(line.data(),line.size(),"SHIELD %d / HULL %d",state.shield,state.hull);
-    hud_text(renderer_,12.0F,66.0F,line.data(),255,181,110);
+    hud_text(&canvas,12.0F,66.0F,line.data(),255,181,110);
   }
   bool threatened=false;
   for (std::size_t i=0;i<current_route.vehicles.size();++i) {
@@ -956,31 +906,31 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     threatened=threatened || (actor.phase==simulation::VehiclePhase::active && actor.warning_ticks>0);
   }
   if (threatened && state.phase==simulation::Phase::racing) {
-    centered_text(renderer_,0.0F,h*0.5F-48.0F,logical_width,"INCOMING FIRE - CHANGE LANE",255,92,60);
+    centered_text(&canvas,0.0F,h*0.5F-48.0F,logical_width,"INCOMING FIRE - CHANGE LANE",255,92,60);
   }
-  fork_hud(renderer_,course,state,w*0.5F);
+  fork_hud(&canvas,course,state,w*0.5F);
   if (state.boost_ticks>0) {
-    SDL_SetRenderDrawColor(renderer_,80,255,160,255);
-    SDL_RenderDebugText(renderer_,12.0F,66.0F,"BOOST ACTIVE");
+    canvas.color(80,255,160,255);
+    canvas.text(12.0F,66.0F,"BOOST ACTIVE");
   }
   if (state.timed || state.phase==simulation::Phase::countdown) {
     const float timer_y=logical_width>=800.0F ? 12.0F : 72.0F;
     std::snprintf(line.data(),line.size(),"TIME %05.1f",
                   static_cast<double>(state.remaining_ticks)/simulation::tick_rate);
     const bool low=state.remaining_ticks<=5*simulation::tick_rate;
-    centered_text(renderer_,0.0F,timer_y,logical_width,line.data(),low?255:90,low?85:255,low?55:178);
+    centered_text(&canvas,0.0F,timer_y,logical_width,line.data(),low?255:90,low?85:255,low?55:178);
     if (state.checkpoint_flash>0) {
       std::snprintf(line.data(),line.size(),"CHECKPOINT +%.1f S",
                     static_cast<double>(state.extension_ticks)/simulation::tick_rate);
-      centered_text(renderer_,0.0F,timer_y+14.0F,logical_width,line.data(),90,255,178);
+      centered_text(&canvas,0.0F,timer_y+14.0F,logical_width,line.data(),90,255,178);
     }
   }
   if (state.phase==simulation::Phase::countdown) {
-    SDL_SetRenderScale(renderer_,5.0F,5.0F);
+    canvas.scale(5.0F);
     const auto count=(state.countdown_ticks+simulation::tick_rate-1)/simulation::tick_rate;
     std::snprintf(line.data(),line.size(),"%d",count);
-    centered_text(renderer_,0.0F,h/5.0F*0.30F,w/5.0F,line.data(),90,255,178);
-    SDL_SetRenderScale(renderer_,2.0F,2.0F);
+    centered_text(&canvas,0.0F,h/5.0F*0.30F,w/5.0F,line.data(),90,255,178);
+    canvas.scale(2.0F);
   } else if (state.phase!=simulation::Phase::racing) {
     const char* result=state.phase==simulation::Phase::finished ? "COURSE COMPLETE" :
       (state.phase==simulation::Phase::timed_out ? "TIME EXPIRED" : "CRAFT WRECKED");
@@ -989,23 +939,23 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     const float panel_width=std::min(logical_width-16.0F,360.0F);
     const float panel_x=(logical_width-panel_width)*0.5F;
     const float panel_y=std::max(100.0F,h*0.5F*0.30F);
-    hud_rect(renderer_,panel_x,panel_y,panel_width,104.0F,12,22,31);
-    centered_text(renderer_,panel_x,panel_y+8.0F,panel_width,result,120,245,180);
+    hud_rect(&canvas,panel_x,panel_y,panel_width,104.0F,12,22,31);
+    centered_text(&canvas,panel_x,panel_y+8.0F,panel_width,result,120,245,180);
     std::snprintf(line.data(),line.size(),"GRADE %s   SCORE %d",grade_names[static_cast<std::size_t>(grade)],state.score);
-    centered_text(renderer_,panel_x,panel_y+24.0F,panel_width,line.data());
+    centered_text(&canvas,panel_x,panel_y+24.0F,panel_width,line.data());
     std::snprintf(line.data(),line.size(),"%05.1f S  |  %d GATES  |  %d DAMAGE",
                   static_cast<double>(state.elapsed_ticks)/simulation::tick_rate,state.checkpoints,state.damage_taken);
-    centered_text(renderer_,panel_x,panel_y+40.0F,panel_width,line.data());
+    centered_text(&canvas,panel_x,panel_y+40.0F,panel_width,line.data());
     std::snprintf(line.data(),line.size(),"%d/%d HITS  |  %d BOOSTS  |  %d IMPACTS",
                   state.hits,state.shots,state.boosts,state.impacts);
-    centered_text(renderer_,panel_x,panel_y+56.0F,panel_width,line.data());
-    centered_text(renderer_,panel_x,panel_y+82.0F,panel_width,"R / START TO RETRY",255,225,135);
+    centered_text(&canvas,panel_x,panel_y+56.0F,panel_width,line.data());
+    centered_text(&canvas,panel_x,panel_y+82.0F,panel_width,"R / START TO RETRY",255,225,135);
   }
-  SDL_SetRenderDrawColor(renderer_,225,243,250,255);
-  SDL_RenderDebugText(renderer_,12.0F,h*0.5F-16.0F,gamepad_
+  canvas.color(225,243,250,255);
+  canvas.text(12.0F,h*0.5F-16.0F,gamepad_
     ? "STICK STEER | RT / SOUTH FIRE | LT BRAKE | START RESTART | M MUTE"
     : "A/D STEER | J FIRE | SPACE BRAKE | R RESTART | F11 WINDOW | M MUTE | ESC QUIT");
-  SDL_SetRenderScale(renderer_,1.0F,1.0F);
-  SDL_RenderPresent(renderer_);
+  canvas.scale(1.0F);
+  native_->draw(camera,batch,canvas,background_count);
 }
 }

@@ -1,12 +1,13 @@
 #pragma once
 #include "null_velocity/simulation.hpp"
+#include <memory>
 
 struct SDL_Window;
-struct SDL_Renderer;
 struct SDL_Gamepad;
 struct SDL_AudioStream;
 
 namespace presentation {
+class NativeDisplay;
 // SDL signed axis -> deterministic semantic input. No SDL dependency in this helper.
 constexpr int steering_axis(int raw) {
   constexpr int dead = 8000;
@@ -51,6 +52,6 @@ private:
   std::uint64_t feedback_tick_{};
   int feedback_damage_{}, feedback_boosts_{};
   SDL_Window* window_{};
-  SDL_Renderer* renderer_{};
+  std::unique_ptr<NativeDisplay> native_;
 };
 }

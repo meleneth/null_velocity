@@ -166,3 +166,21 @@ Feral actions require a clean Git working tree. Generators commit each logical c
 <!-- feral:entry:646562 -->
 - Edit and commit `packaging/debian/metadata.cmake`, then run `feral package` (native Release). Packages appear in `build/desktop/release/packages/`. Requires CPack, dpkg and dpkg-dev.
 <!-- feral:capabilities:end -->
+
+## Native perspective rendering
+
+The chase camera, sampled track surface, route forks, vehicle parts, traffic
+and combat geometry now submit world-space indexed meshes through Parallax.
+Parallax provides Vulkan depth testing, perspective clipping, HDR bloom,
+material lighting and bounded streamed geometry. The road and vehicles share
+persistent GPU buffers; tessellation remains CPU-side and uses the same
+simulation geometry. The HUD is a separate post-tone-map Parallax Canvas layer.
+SDL still owns the window, input, audio and gamepad. Simulation is unchanged.
+
+Existing checkouts: enable the Vulkan capability once with the installed
+Feral generator (`feral use vulkan --target presentation`) to record the SDK
+and regenerate Docker/GitLab dependency policy. The checked-in bootstrap uses
+that capability for new projects. Native builds require Vulkan 1.2 headers,
+loader and glslangValidator; shaders compile offline from the pinned Parallax
+source, and the Debian runtime package installs the SPIR-V files.
+`feral build`, `feral test` and `feral run` then work with the desktop profile.

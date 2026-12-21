@@ -65,6 +65,7 @@ feral use eventpp --target simulation
 feral use json --target simulation
 feral use fmt
 feral use sdl3 --target presentation
+feral use vulkan --target presentation
 feral use sdl_ttf --target presentation
 feral use catch2
 
