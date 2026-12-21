@@ -62,3 +62,8 @@ target_link_libraries(simulation PRIVATE EnTT::EnTT Boost::sml eventpp::eventpp 
 target_link_libraries(null_velocity PRIVATE fmt::fmt simulation presentation)
 target_link_libraries(presentation PRIVATE SDL3::SDL3 SDL3_ttf::SDL3_ttf)
 target_link_libraries(null_velocity_smoke PRIVATE Catch2::Catch2WithMain)
+find_program(FERAL_HOST_RUBY NAMES ruby REQUIRED NO_CMAKE_FIND_ROOT_PATH)
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/tracks.hpp" COMMAND "${FERAL_HOST_RUBY}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_tracks.rb" "${CMAKE_CURRENT_SOURCE_DIR}/content/tracks.rb" "${CMAKE_CURRENT_BINARY_DIR}/generated/tracks.hpp" DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_tracks.rb" "${CMAKE_CURRENT_SOURCE_DIR}/content/tracks.rb" VERBATIM)
+add_custom_target(tracks_generate DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/generated/tracks.hpp")
+add_dependencies(simulation tracks_generate)
+target_include_directories(simulation PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
