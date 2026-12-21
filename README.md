@@ -26,4 +26,6 @@ Feral actions require a clean Git working tree. Generators commit each logical c
 - Recipe `entt` (`v3.15.0`) links `EnTT::EnTT` to `simulation`.
 <!-- feral:entry:7573653a736d6c3a73696d756c6174696f6e -->
 - Recipe `sml` (`v1.1.8`) links `Boost::sml` to `simulation`.
+<!-- feral:entry:7573653a6576656e7470703a73696d756c6174696f6e -->
+- Recipe `eventpp` (`v0.1.3`) links `eventpp::eventpp` to `simulation`.
 <!-- feral:capabilities:end -->
