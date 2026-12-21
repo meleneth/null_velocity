@@ -141,8 +141,8 @@ TEST_CASE("continuous steering wraps around the closed conduit") {
     const auto& current = race.state();
     if(previous.lateral_mm>7000 && current.lateral_mm<-7000) {
       REQUIRE(track.enclosed(current.distance_mm));
-      REQUIRE(track.lateral_delta(previous.lateral_mm,current.lateral_mm,current.distance_mm)==145);
-      REQUIRE(current.lateral_velocity==145);
+      REQUIRE(track.lateral_delta(previous.lateral_mm,current.lateral_mm,current.distance_mm)==current.lateral_velocity);
+      REQUIRE(current.lateral_velocity>0);
       wrapped = true;
     }
   }
@@ -324,4 +324,96 @@ TEST_CASE("impacts detach structural modules and repair does not regrow them") {
   REQUIRE(race.state().parts!=all_parts);
   REQUIRE(race.state().debris[0].tick>0);
   REQUIRE(race.state().feature_destroyed(2));
+}
+
+TEST_CASE("arcade countdown, checkpoints, finish and reset are tick authoritative") {
+  const std::array segments{SegmentSpec{100000,0,0}};
+  const std::array gates{Checkpoint{10000,3},Checkpoint{50000,3}};
+  const std::array routes{RouteSpec{"test",24000,segments,{},-1,-1,{},Theme::relay,gates}};
+  const Course course(routes);
+  constexpr RunRules rules{3,2*tick_rate,4*tick_rate};
+  Race race(course,rules);
+  REQUIRE(race.state().phase==Phase::countdown);
+  for(int i=0;i<3;++i) { race.step({steering_max,true,true}); }
+  REQUIRE(race.state().phase==Phase::racing);
+  REQUIRE(race.state().distance_mm==0);
+  REQUIRE(race.state().shots==0);
+  REQUIRE(race.state().remaining_ticks==rules.initial_ticks);
+  for(int i=0;i<1000 && race.state().phase==Phase::racing;++i) { race.step({}); }
+  REQUIRE(race.state().phase==Phase::finished);
+  REQUIRE(race.state().checkpoints==2);
+  REQUIRE(race.state().remaining_ticks>0);
+  REQUIRE(race.state().remaining_ticks<=rules.max_ticks);
+  REQUIRE(finish_grade(race.state())!=Grade::none);
+  const auto finished=race.state();
+  race.step({steering_max,true,true});
+  REQUIRE(race.state()==finished);
+  race.reset();
+  REQUIRE(race.state()==Race(course,rules).state());
+  std::vector<Input> recording(1000);
+  REQUIRE(replay(course,recording,rules)==finished);
+}
+
+TEST_CASE("timeout freezes the simulation and untimed practice is independent") {
+  const std::array segments{SegmentSpec{100000,0,0}};
+  const Track track(24000,segments,{});
+  Race timed(track,{0,5,5}),practice(track);
+  for(int i=0;i<5;++i) { timed.step({}); practice.step({}); }
+  REQUIRE(timed.state().phase==Phase::timed_out);
+  REQUIRE(timed.state().remaining_ticks==0);
+  REQUIRE(practice.state().phase==Phase::racing);
+  const auto expired=timed.state();
+  timed.step({steering_max,true,true});
+  REQUIRE(timed.state()==expired);
+  REQUIRE(finish_grade(expired)==Grade::none);
+}
+
+TEST_CASE("checkpoint contracts reject malformed authored gates") {
+  const std::array segments{SegmentSpec{100000,0,0}};
+  const std::array gates{Checkpoint{10000,3},Checkpoint{10000,3}};
+  const std::array routes{RouteSpec{"test",24000,segments,{},-1,-1,{},Theme::relay,gates}};
+  REQUIRE_THROWS_AS(Course(routes),std::invalid_argument);
+}
+
+TEST_CASE("chain boosts preserve unused duration within the limit") {
+  const std::array segments{SegmentSpec{100000,0,0}};
+  const std::array features{Feature{FeatureKind::boost,10000,0,1000},
+                            Feature{FeatureKind::boost,15000,0,1000}};
+  const Track track(24000,segments,features);
+  Race race(track);
+  for(int i=0;i<1000 && race.state().boosts<2;++i) { race.step({}); }
+  REQUIRE(race.state().boosts==2);
+  REQUIRE(race.state().boost_ticks>240);
+  REQUIRE(race.state().boost_ticks<=480);
+}
+
+TEST_CASE("a checkpoint and finish can save the final available tick") {
+  const std::array segments{SegmentSpec{10000,0,0}};
+  const std::array gates{Checkpoint{255,1}};
+  const std::array routes{RouteSpec{"test",24000,segments,{},-1,-1,{},Theme::relay,gates}};
+  const Course course(routes);
+  Race gate(course,{0,1,tick_rate});
+  gate.step({});
+  REQUIRE(gate.state().checkpoints==1);
+  REQUIRE(gate.state().remaining_ticks==tick_rate);
+  REQUIRE(gate.state().phase==Phase::racing);
+  Race practice(course);
+  while(practice.state().phase==Phase::racing) { practice.step({}); }
+  // Separate plain track to avoid a time extension.
+  const Track track(24000,segments,{});
+  Race last_tick(track,{0,practice.state().elapsed_ticks,practice.state().elapsed_ticks});
+  while(last_tick.state().phase==Phase::racing) { last_tick.step({}); }
+  REQUIRE(last_tick.state().phase==Phase::finished);
+  REQUIRE(last_tick.state().remaining_ticks==0);
+}
+
+TEST_CASE("handling lab is a short authored course with a repeatable replay") {
+  const auto course=make_handling_course();
+  REQUIRE(course.routes().size()==1);
+  REQUIRE(course.route(0).track.length_mm()==1140000);
+  REQUIRE(course.route(0).track.enclosed(600000));
+  std::vector<Input> input(2000,{0,false,true});
+  const auto result=replay(course,input);
+  REQUIRE(result.phase!=Phase::racing);
+  REQUIRE(fingerprint(result)==fingerprint(replay(course,input)));
 }

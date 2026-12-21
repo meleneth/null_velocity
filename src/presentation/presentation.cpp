@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -484,8 +485,14 @@ Display::Display() {
   fullscreen_=SDL_SetWindowFullscreen(window_,true);
   SDL_SetRenderVSync(renderer_,1);
   connect_gamepad();
+  if (SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+    SDL_AudioSpec spec{SDL_AUDIO_F32,1,48000};
+    audio_=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,nullptr,nullptr);
+    if (audio_) { SDL_ResumeAudioStreamDevice(audio_); }
+  }
 }
 Display::~Display() {
+  if (audio_) { SDL_DestroyAudioStream(audio_); }
   if (gamepad_) { SDL_CloseGamepad(gamepad_); }
   SDL_DestroyRenderer(renderer_);
   SDL_DestroyWindow(window_);
@@ -518,6 +525,7 @@ Controls Display::poll() {
       connect_gamepad();
     }
     if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
+      if (event.key.scancode==SDL_SCANCODE_M) { muted_=!muted_; }
       if (event.key.scancode==SDL_SCANCODE_R) { controls.restart=true; }
       if (event.key.scancode==SDL_SCANCODE_F11 && SDL_SetWindowFullscreen(window_,!fullscreen_)) {
         fullscreen_=!fullscreen_;
@@ -553,8 +561,81 @@ Controls Display::poll() {
   return controls;
 }
 
+void Display::update_audio(const simulation::State& state) {
+  if (!audio_) { return; }
+  constexpr int sample_rate=48000;
+  constexpr double tau=2.0*std::numbers::pi;
+  const auto cue=[this](double hz,double slide,int milliseconds) {
+    cue_frequency_=hz;
+    cue_slide_=slide;
+    cue_duration_=milliseconds*48;
+    cue_samples_=cue_duration_;
+    cue_phase_=0.0;
+  };
+  if (state.tick<feedback_tick_) {
+    audio_shots_=audio_damage_=audio_boosts_=audio_gates_=audio_count_=audio_seconds_=0;
+    cue_samples_=0;
+    SDL_ClearAudioStream(audio_);
+  }
+  const int count=(state.countdown_ticks+simulation::tick_rate-1)/simulation::tick_rate;
+  const int seconds=(state.remaining_ticks+simulation::tick_rate-1)/simulation::tick_rate;
+  if (state.phase!=audio_phase_ && state.phase==simulation::Phase::finished) { cue(660,440,350); }
+  else if (state.phase!=audio_phase_ && (state.phase==simulation::Phase::timed_out ||
+                                        state.phase==simulation::Phase::wrecked)) { cue(220,-150,400); }
+  else if (state.phase==simulation::Phase::countdown && count!=audio_count_) { cue(440,0,110); }
+  else if (audio_phase_==simulation::Phase::countdown && state.phase==simulation::Phase::racing) { cue(880,220,180); }
+  else if (state.damage_taken>audio_damage_) { cue(95,-60,180); }
+  else if (state.checkpoints>audio_gates_) { cue(680,500,220); }
+  else if (state.boosts>audio_boosts_) { cue(170,500,240); }
+  else if (state.shots>audio_shots_) { cue(980,-700,75); }
+  else if (state.timed && state.phase==simulation::Phase::racing && seconds<=5 && seconds!=audio_seconds_) { cue(330,0,100); }
+  audio_phase_=state.phase;
+  audio_shots_=state.shots;
+  audio_damage_=state.damage_taken;
+  audio_boosts_=state.boosts;
+  audio_gates_=state.checkpoints;
+  audio_count_=count;
+  audio_seconds_=seconds;
+  int queued=SDL_GetAudioStreamQueued(audio_);
+  if (queued<0) { return; }
+  std::array<float,512> samples{};
+  while (queued<static_cast<int>(sizeof(samples)*4)) {
+    for (auto& sample:samples) {
+      const double speed=state.phase==simulation::Phase::racing ? state.speed_mm_per_tick : 0.0;
+      engine_phase_=std::fmod(engine_phase_+tau*(48.0+speed*0.11)/sample_rate,tau);
+      const double engine=speed>0 ? 0.045*std::sin(engine_phase_)+0.025*std::sin(engine_phase_*2.0) : 0.0;
+      double signal=0.0;
+      if (cue_samples_>0) {
+        const double envelope=static_cast<double>(cue_samples_)/cue_duration_;
+        const double hz=cue_frequency_+cue_slide_*(1.0-envelope);
+        cue_phase_=std::fmod(cue_phase_+tau*hz/sample_rate,tau);
+        signal=0.13*envelope*std::sin(cue_phase_);
+        --cue_samples_;
+      }
+      sample=muted_?0.0F:static_cast<float>(engine+signal);
+    }
+    if (!SDL_PutAudioStreamData(audio_,samples.data(),static_cast<int>(sizeof(samples)))) { break; }
+    queued+=static_cast<int>(sizeof(samples));
+  }
+}
+
 void Display::draw(const simulation::Course& course,const simulation::State& state,
                    simulation::RenderPosition position) {
+  update_audio(state);
+  if (state.tick<feedback_tick_) {
+    feedback_damage_=0;
+    feedback_boosts_=0;
+  }
+  if (gamepad_) {
+    if (state.damage_taken>feedback_damage_) {
+      SDL_RumbleGamepad(gamepad_,46000,32000,180);
+    } else if (state.boosts>feedback_boosts_) {
+      SDL_RumbleGamepad(gamepad_,12000,28000,100);
+    }
+  }
+  feedback_tick_=state.tick;
+  feedback_damage_=state.damage_taken;
+  feedback_boosts_=state.boosts;
   const auto& active=course.route(position.route_id);
   const auto& track=active.track;
   const double animation=static_cast<double>(state.tick)/simulation::tick_rate;
@@ -706,6 +787,30 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
   });
   for(const auto& item:visible_features) { feature(batch,camera,item.route->track,*item.item,animation); }
 
+  if (state.timed) {
+    for (const auto& route:course.routes()) {
+      for (const auto& checkpoint:route.checkpoints) {
+        const int relative=route.start_mm+checkpoint.distance_mm-total;
+        if (relative<-10000 || relative>420000) { continue; }
+        const auto gate=route.track.sample(static_cast<double>(checkpoint.distance_mm));
+        const auto before=route.track.sample(static_cast<double>(checkpoint.distance_mm-1800));
+        const double half=gate.width_m*0.5;
+        const Color light{0.25F,1.0F,0.72F,1.0F};
+        // Full-width surface-following gate works in open and enclosed terrain.
+        for (int i=0;i<24;++i) {
+          const double lo=std::lerp(-half,half,static_cast<double>(i)/24.0);
+          const double hi=std::lerp(-half,half,static_cast<double>(i+1)/24.0);
+          const bool lit=(i+static_cast<int>(animation*10.0))%4<2;
+          strip(batch,camera,lit ? light : road_dark,before,gate,lo,hi,0.09);
+          if (lit) {
+            polygon(batch,camera,light,{gate.surface(lo,0.12),gate.surface(hi,0.12),
+              gate.surface(hi,1.0),gate.surface(lo,1.0)});
+          }
+        }
+      }
+    }
+  }
+
   struct VehicleDraw { const simulation::VehicleSpec* spec; ShipPose pose; double depth; };
   std::vector<VehicleDraw> moving;
   for(const auto& route:course.routes()) {
@@ -815,7 +920,7 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
                 current_route.fork() ? "FORK" : "FINISH");
   SDL_RenderDebugText(renderer_,12.0F,26.0F,line.data());
   std::snprintf(line.data(),line.size(),"BOOST %d  |  IMPACTS %d  |  %05.1f S",
-                state.boosts,state.impacts,static_cast<double>(state.tick)/simulation::tick_rate);
+                state.boosts,state.impacts,static_cast<double>(state.elapsed_ticks)/simulation::tick_rate);
   SDL_RenderDebugText(renderer_,12.0F,40.0F,line.data());
   std::snprintf(line.data(),line.size(),"SCORE %06d  |  COMBO X%d  |  HITS %d",
                 state.score,std::max(1,state.combo),state.hits);
@@ -858,17 +963,48 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     SDL_SetRenderDrawColor(renderer_,80,255,160,255);
     SDL_RenderDebugText(renderer_,12.0F,66.0F,"BOOST ACTIVE");
   }
-  if (state.phase==simulation::Phase::finished || state.phase==simulation::Phase::wrecked) {
-    std::snprintf(line.data(),line.size(),"%s  |  SCORE %d  |  %d/%d HITS",
-                  state.phase==simulation::Phase::finished ? "COURSE COMPLETE" : "CRAFT WRECKED",
-                  state.score,state.hits,state.shots);
-    centered_text(renderer_,0.0F,100.0F,w*0.5F,line.data(),120,245,180);
-    centered_text(renderer_,0.0F,114.0F,w*0.5F,"R / START TO RESTART");
+  if (state.timed || state.phase==simulation::Phase::countdown) {
+    const float timer_y=logical_width>=800.0F ? 12.0F : 72.0F;
+    std::snprintf(line.data(),line.size(),"TIME %05.1f",
+                  static_cast<double>(state.remaining_ticks)/simulation::tick_rate);
+    const bool low=state.remaining_ticks<=5*simulation::tick_rate;
+    centered_text(renderer_,0.0F,timer_y,logical_width,line.data(),low?255:90,low?85:255,low?55:178);
+    if (state.checkpoint_flash>0) {
+      std::snprintf(line.data(),line.size(),"CHECKPOINT +%.1f S",
+                    static_cast<double>(state.extension_ticks)/simulation::tick_rate);
+      centered_text(renderer_,0.0F,timer_y+14.0F,logical_width,line.data(),90,255,178);
+    }
+  }
+  if (state.phase==simulation::Phase::countdown) {
+    SDL_SetRenderScale(renderer_,5.0F,5.0F);
+    const auto count=(state.countdown_ticks+simulation::tick_rate-1)/simulation::tick_rate;
+    std::snprintf(line.data(),line.size(),"%d",count);
+    centered_text(renderer_,0.0F,h/5.0F*0.30F,w/5.0F,line.data(),90,255,178);
+    SDL_SetRenderScale(renderer_,2.0F,2.0F);
+  } else if (state.phase!=simulation::Phase::racing) {
+    const char* result=state.phase==simulation::Phase::finished ? "COURSE COMPLETE" :
+      (state.phase==simulation::Phase::timed_out ? "TIME EXPIRED" : "CRAFT WRECKED");
+    const auto grade=simulation::finish_grade(state);
+    constexpr std::array grade_names{"-", "C", "B", "A", "S"};
+    const float panel_width=std::min(logical_width-16.0F,360.0F);
+    const float panel_x=(logical_width-panel_width)*0.5F;
+    const float panel_y=std::max(100.0F,h*0.5F*0.30F);
+    hud_rect(renderer_,panel_x,panel_y,panel_width,104.0F,12,22,31);
+    centered_text(renderer_,panel_x,panel_y+8.0F,panel_width,result,120,245,180);
+    std::snprintf(line.data(),line.size(),"GRADE %s   SCORE %d",grade_names[static_cast<std::size_t>(grade)],state.score);
+    centered_text(renderer_,panel_x,panel_y+24.0F,panel_width,line.data());
+    std::snprintf(line.data(),line.size(),"%05.1f S  |  %d GATES  |  %d DAMAGE",
+                  static_cast<double>(state.elapsed_ticks)/simulation::tick_rate,state.checkpoints,state.damage_taken);
+    centered_text(renderer_,panel_x,panel_y+40.0F,panel_width,line.data());
+    std::snprintf(line.data(),line.size(),"%d/%d HITS  |  %d BOOSTS  |  %d IMPACTS",
+                  state.hits,state.shots,state.boosts,state.impacts);
+    centered_text(renderer_,panel_x,panel_y+56.0F,panel_width,line.data());
+    centered_text(renderer_,panel_x,panel_y+82.0F,panel_width,"R / START TO RETRY",255,225,135);
   }
   SDL_SetRenderDrawColor(renderer_,225,243,250,255);
   SDL_RenderDebugText(renderer_,12.0F,h*0.5F-16.0F,gamepad_
-    ? "STICK STEER | RT / SOUTH FIRE | LT BRAKE | START RESTART"
-    : "A/D STEER | J FIRE | SPACE BRAKE | R RESTART | F11 WINDOW | ESC QUIT");
+    ? "STICK STEER | RT / SOUTH FIRE | LT BRAKE | START RESTART | M MUTE"
+    : "A/D STEER | J FIRE | SPACE BRAKE | R RESTART | F11 WINDOW | M MUTE | ESC QUIT");
   SDL_SetRenderScale(renderer_,1.0F,1.0F);
   SDL_RenderPresent(renderer_);
 }

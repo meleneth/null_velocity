@@ -1,5 +1,6 @@
 #include "null_velocity/simulation.hpp"
 #include "tracks.hpp"
+#include "handling.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -237,8 +238,18 @@ Course::Course(std::span<const RouteSpec> specs) {
     }
     routes_.push_back({spec.name,Track(spec.width_mm,spec.segments,spec.features,anchor),
                        parent,spec.left,spec.right,start,offsets[index],feature_offset,vehicle_offset,
-                       std::vector<VehicleSpec>(spec.vehicles.begin(),spec.vehicles.end()),spec.theme});
+                       std::vector<VehicleSpec>(spec.vehicles.begin(),spec.vehicles.end()),spec.theme,
+                       std::vector<Checkpoint>(spec.checkpoints.begin(),spec.checkpoints.end())});
     const auto& built=routes_.back();
+    int previous_checkpoint=0;
+    for (const auto& checkpoint:built.checkpoints) {
+      if (checkpoint.distance_mm<=previous_checkpoint ||
+          checkpoint.distance_mm>=built.track.length_mm() ||
+          checkpoint.seconds<1 || checkpoint.seconds>30) {
+        throw std::invalid_argument("invalid or unordered checkpoint");
+      }
+      previous_checkpoint=checkpoint.distance_mm;
+    }
     for (const auto& vehicle:built.vehicles) {
       if (vehicle.distance_mm<=0 || vehicle.distance_mm>=built.track.length_mm() ||
           vehicle.speed_mm_per_tick<100 || vehicle.speed_mm_per_tick>700 ||
@@ -261,8 +272,51 @@ const Route& Course::route(int id) const {
   return routes_.at(static_cast<std::size_t>(id));
 }
 Course make_course() {
-  static_assert(generated::tracks::schema_version == 6);
+  static_assert(generated::tracks::schema_version == 7);
   return Course(generated::tracks::routes);
+}
+Course make_handling_course() {
+  static_assert(generated::handling::schema_version==7);
+  return Course(generated::handling::routes);
+}
+namespace {
+void validate_rules(RunRules rules) {
+  if (rules.countdown_ticks<0 || rules.countdown_ticks>10*tick_rate ||
+      rules.initial_ticks<0 || rules.max_ticks<rules.initial_ticks ||
+      rules.max_ticks>120*tick_rate ||
+      (rules.initial_ticks==0 && rules.max_ticks!=0)) {
+    throw std::invalid_argument("invalid run rules");
+  }
+}
+}
+Race::Race(const Track& track, RunRules rules) : track_(&track), rules_(rules) {
+  validate_rules(rules_);
+  reset();
+}
+Race::Race(const Course& course, RunRules rules) : course_(&course), rules_(rules) {
+  validate_rules(rules_);
+  reset();
+}
+void Race::reset() {
+  state_={};
+  state_.timed=rules_.initial_ticks>0;
+  state_.remaining_ticks=rules_.initial_ticks;
+  state_.countdown_ticks=rules_.countdown_ticks;
+  if (state_.countdown_ticks>0) {
+    state_.phase=Phase::countdown;
+    state_.speed_mm_per_tick=0;
+  }
+}
+Grade finish_grade(const State& state) {
+  if (state.phase!=Phase::finished || !state.timed) { return Grade::none; }
+  const int distance=std::max(1,state.total_distance_mm/1000);
+  // Score density normalizes different route lengths; damage is cumulative,
+  // so repairing at the finish cannot erase mistakes.
+  const auto density=static_cast<std::int64_t>(state.score)*1000/distance;
+  if (state.remaining_ticks>=8*tick_rate && density>=800 && state.damage_taken<=20) { return Grade::s; }
+  if (state.remaining_ticks>=4*tick_rate && density>=500 && state.damage_taken<=60) { return Grade::a; }
+  if (state.remaining_ticks>=tick_rate && density>=250 && state.damage_taken<=160) { return Grade::b; }
+  return Grade::c;
 }
 const Track& Race::active_track() const {
   return course_ ? course_->route(state_.route_id).track : *track_;
@@ -316,6 +370,7 @@ void Race::emit(EffectKind kind,int distance_mm,int lateral_mm,int end_mm) {
 void Race::damage(int amount,int piercing) {
   auto& s=state_;
   const int shield_loss=std::min(s.shield,amount-std::min(amount,piercing));
+  s.damage_taken+=shield_loss+std::min(s.hull,amount-shield_loss);
   s.shield-=shield_loss;
   s.hull=std::max(0,s.hull-(amount-shield_loss));
   s.damage_flash=36;
@@ -456,9 +511,20 @@ void Race::fire_pulse() {
 }
 
 void Race::step(Input input) {
-  if (state_.phase == Phase::finished) { return; }
   auto& s = state_;
+  if (s.phase==Phase::countdown) {
+    ++s.tick;
+    if (--s.countdown_ticks==0) {
+      s.phase=Phase::racing;
+      s.speed_mm_per_tick=250;
+    }
+    return;
+  }
+  if (s.phase!=Phase::racing) { return; }
   ++s.tick;
+  ++s.elapsed_ticks;
+  if (s.checkpoint_flash>0) { --s.checkpoint_flash; }
+  if (s.timed) { --s.remaining_ticks; }
   if (s.damage_flash>0) { --s.damage_flash; }
   update_vehicles();
   if (s.phase==Phase::wrecked) { return; }
@@ -476,8 +542,11 @@ void Race::step(Input input) {
   }
   if (s.boost_ticks > 0) { --s.boost_ticks; }
 
-  const int desired = std::clamp(input.steering, -steering_max, steering_max) * 145 / steering_max;
-  s.lateral_velocity += std::clamp(desired - s.lateral_velocity, -12, 12);
+  // Slower craft can change lanes more sharply; high speed carries inertia.
+  const int steering_limit=std::clamp(230-s.speed_mm_per_tick/14,120,210);
+  const int response=std::clamp(20-s.speed_mm_per_tick/95,5,18);
+  const int desired=std::clamp(input.steering,-steering_max,steering_max)*steering_limit/steering_max;
+  s.lateral_velocity+=std::clamp(desired-s.lateral_velocity,-response,response);
   const int travel = s.speed_mm_per_tick;
   const int lateral = s.lateral_velocity;
   const int first = std::min(travel,active_track().length_mm()-s.distance_mm);
@@ -501,6 +570,11 @@ void Race::step(Input input) {
       s.score+=500;
     }
   }
+  // Crossing a gate or finish on the last tick is valid.
+  if (s.phase==Phase::racing && s.timed && s.remaining_ticks<=0) {
+    s.phase=Phase::timed_out;
+    s.beam_ticks=0;
+  }
 }
 
 void Race::traverse(int travel_mm,int lateral_mm) {
@@ -518,6 +592,16 @@ void Race::traverse(int travel_mm,int lateral_mm) {
   if (!closed && s.lateral_mm!=proposed) {
     s.lateral_velocity=0;
     s.speed_mm_per_tick=std::max(100,s.speed_mm_per_tick-20);
+  }
+  if (s.timed && course_) {
+    for (const auto& gate:course_->route(s.route_id).checkpoints) {
+      if (gate.distance_mm<=old_distance || gate.distance_mm>s.distance_mm) { continue; }
+      const int before=s.remaining_ticks;
+      s.remaining_ticks=std::min(rules_.max_ticks,before+gate.seconds*tick_rate);
+      s.extension_ticks=s.remaining_ticks-before;
+      s.checkpoint_flash=2*tick_rate;
+      ++s.checkpoints;
+    }
   }
   const int lateral_change=track.lateral_delta(old_lateral,s.lateral_mm,s.distance_mm);
   int feature_index=0;
@@ -538,7 +622,7 @@ void Race::traverse(int travel_mm,int lateral_mm) {
       emit(EffectKind::repair,s.distance_mm,s.lateral_mm);
     } else if (feature.kind==FeatureKind::boost) {
       ++s.boosts;
-      s.boost_ticks=240;
+      s.boost_ticks=std::min(480,s.boost_ticks+240);
       s.score+=feature.points;
       emit(EffectKind::boost,s.distance_mm,s.lateral_mm);
     } else {
@@ -563,6 +647,9 @@ std::uint64_t fingerprint(const State& s) {
     }
   };
   add(s.tick);
+  for (const int value:{s.countdown_ticks,s.remaining_ticks,s.elapsed_ticks,s.checkpoints,
+       s.checkpoint_flash,s.extension_ticks,s.damage_taken}) { add(static_cast<std::uint64_t>(value)); }
+  add(static_cast<std::uint64_t>(s.timed));
   add(static_cast<std::uint64_t>(s.distance_mm));
   add(static_cast<std::uint64_t>(s.route_id));
   add(static_cast<std::uint64_t>(s.total_distance_mm));
@@ -607,13 +694,13 @@ std::uint64_t fingerprint(const State& s) {
   }
   return hash;
 }
-State replay(const Track& track, std::span<const Input> inputs) {
-  Race race(track);
+State replay(const Track& track, std::span<const Input> inputs, RunRules rules) {
+  Race race(track,rules);
   for (const auto input : inputs) { race.step(input); }
   return race.state();
 }
-State replay(const Course& course, std::span<const Input> inputs) {
-  Race race(course);
+State replay(const Course& course, std::span<const Input> inputs, RunRules rules) {
+  Race race(course,rules);
   for (const auto input : inputs) { race.step(input); }
   return race.state();
 }

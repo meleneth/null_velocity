@@ -76,6 +76,10 @@ track :glass_relay do
 
   fork left: :cinder_cut, right: :relay_express
 
+  checkpoint at: 900_000, seconds: 10
+  checkpoint at: 1_800_000, seconds: 10
+  checkpoint at: 2_700_000, seconds: 10
+  checkpoint at: 3_500_000, seconds: 10
 end
 
 
@@ -122,6 +126,9 @@ track :cinder_cut, width: :medium, theme: :furnace do
   traffic at: 1_230_000, lateral: 4_000, speed: 410, half_width: 1_600, weave: 2_000
 
   fork left: :furnace_drop, right: :copper_spine
+
+  checkpoint at: 800_000, seconds: 9
+  checkpoint at: 1_500_000, seconds: 9
 end
 
 # Longer, fast route: gentler curves, frequent boost opportunities.
@@ -172,6 +179,10 @@ track :relay_express, width: :medium, theme: :sky do
   traffic at: 1_910_000, lateral: 8_000, speed: 450, half_width: 1_900, weave: 2_000
 
   fork left: :prism_vault, right: :skyline_rush
+
+  checkpoint at: 800_000, seconds: 9
+  checkpoint at: 1_600_000, seconds: 9
+  checkpoint at: 2_100_000, seconds: 7
 end
 
 
@@ -193,6 +204,8 @@ track :furnace_drop, width: :medium, theme: :furnace do
   hostile at: 325_000, lateral: 3_500, speed: 300, half_width: 1300, weave: 1_500
   traffic at: 560_000, lateral: -3_000, speed: 390, half_width: 1800, weave: 1_500
   hostile at: 795_000, lateral: 3_500, speed: 300, half_width: 1300, weave: 1_500
+
+  checkpoint at: 450_000, seconds: 6
 end
 
 
@@ -216,6 +229,8 @@ track :copper_spine, width: :medium, theme: :copper do
   hostile at: 325_000, lateral: 3_500, speed: 300, half_width: 1300, weave: 1_500
   traffic at: 560_000, lateral: -3_000, speed: 390, half_width: 1800, weave: 1_500
   hostile at: 795_000, lateral: 3_500, speed: 300, half_width: 1300, weave: 1_500
+
+  checkpoint at: 550_000, seconds: 6
 end
 
 
@@ -241,6 +256,8 @@ track :prism_vault, width: :medium, theme: :prism do
   traffic at: 560_000, lateral: -3_000, speed: 390, half_width: 1800, weave: 1_500
   hostile at: 795_000, lateral: 3_500, speed: 300, half_width: 1300, weave: 1_500
   traffic at: 1_030_000, lateral: -3_000, speed: 390, half_width: 1800, weave: 1_500
+
+  checkpoint at: 600_000, seconds: 6
 end
 
 
@@ -267,4 +284,6 @@ track :skyline_rush, width: :medium, theme: :sky do
   traffic at: 560_000, lateral: -3_000, speed: 390, half_width: 1800, weave: 1_500
   hostile at: 795_000, lateral: 3_500, speed: 300, half_width: 1300, weave: 1_500
   traffic at: 1_030_000, lateral: -3_000, speed: 390, half_width: 1800, weave: 1_500
+
+  checkpoint at: 650_000, seconds: 6
 end

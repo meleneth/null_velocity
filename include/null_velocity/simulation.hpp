@@ -88,6 +88,7 @@ struct VehicleState {
 enum class Theme { relay, furnace, copper, prism, sky };
 
 // A rooted, directed split tree. Joins currently require flat, open parent exits.
+struct Checkpoint { int distance_mm, seconds; };
 struct RouteSpec {
   std::string_view name;
   int width_mm;
@@ -96,6 +97,7 @@ struct RouteSpec {
   int left{-1}, right{-1};
   std::span<const VehicleSpec> vehicles{};
   Theme theme{Theme::relay};
+  std::span<const Checkpoint> checkpoints{};
 };
 struct Route {
   std::string_view name;
@@ -106,6 +108,7 @@ struct Route {
   int vehicle_offset{};
   std::vector<VehicleSpec> vehicles;
   Theme theme{Theme::relay};
+  std::vector<Checkpoint> checkpoints;
   [[nodiscard]] bool fork() const { return left >= 0; }
 };
 class Course {
@@ -117,6 +120,7 @@ private:
   std::vector<Route> routes_;
 };
 Course make_course();
+Course make_handling_course();
 
 constexpr int steering_max = 1000;
 struct Input {
@@ -124,7 +128,12 @@ struct Input {
   bool brake{};
   bool fire{};
 };
-enum class Phase { racing, finished, wrecked };
+enum class Phase { racing, finished, wrecked, countdown, timed_out };
+struct RunRules {
+  int countdown_ticks{}, initial_ticks{}, max_ticks{};
+};
+constexpr RunRules arcade_rules{3*tick_rate, 18*tick_rate, 30*tick_rate};
+enum class Grade { none, c, b, a, s };
 constexpr int part_count=6;
 constexpr unsigned all_parts=(1U<<part_count)-1U;
 struct DetachedPart {
@@ -147,6 +156,9 @@ struct State {
   int speed_mm_per_tick{250};
   int boost_ticks{};
   int boosts{}, impacts{};
+  int countdown_ticks{}, remaining_ticks{}, elapsed_ticks{};
+  int checkpoints{}, checkpoint_flash{}, extension_ticks{}, damage_taken{};
+  bool timed{};
   int score{}, combo{}, combo_ticks{};
   int shots{}, hits{}, destroyed{};
   int fire_cooldown{}, beam_ticks{}, beam_end_mm{}, beam_lateral_mm{};
@@ -166,11 +178,11 @@ struct State {
 
 class Race {
 public:
-  explicit Race(const Track& track) : track_(&track) {}
-  explicit Race(const Course& course) : course_(&course) {}
+  explicit Race(const Track& track, RunRules rules = {});
+  explicit Race(const Course& course, RunRules rules = {});
   void step(Input input);
   [[nodiscard]] const State& state() const { return state_; }
-  void reset() { state_ = {}; }
+  void reset();
 private:
   const Track* track_{};
   const Course* course_{};
@@ -183,6 +195,7 @@ private:
   void collide_vehicles(int old_distance,int old_lateral);
   void damage(int amount,int piercing);
   void emit(EffectKind kind,int distance_mm,int lateral_mm,int end_mm=0);
+  RunRules rules_;
   State state_;
 };
 
@@ -192,10 +205,12 @@ enum class ContactKind { none, feature, traffic, hostile };
 struct PulseContact { ContactKind kind{ContactKind::none}; int index{-1},distance_mm{}; };
 PulseContact pulse_contact(const Route& route,const State& state);
 
+[[nodiscard]] Grade finish_grade(const State& state);
+
 // Stable field-wise FNV-1a fingerprint; no padding or floating point.
 std::uint64_t fingerprint(const State& state);
-State replay(const Track& track, std::span<const Input> inputs);
-State replay(const Course& course, std::span<const Input> inputs);
+State replay(const Track& track, std::span<const Input> inputs, RunRules rules = {});
+State replay(const Course& course, std::span<const Input> inputs, RunRules rules = {});
 struct RenderPosition { int route_id{}; double distance_mm{}, lateral_mm{}; };
 RenderPosition interpolate(const Course& course, const State& previous,
                            const State& current, double alpha);

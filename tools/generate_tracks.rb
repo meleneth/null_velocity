@@ -3,7 +3,7 @@ require "tempfile"
 
 class RouteBuilder
   WIDTHS = { small: 16_000, medium: 24_000, big: 48_000 }.freeze
-  attr_reader :name, :width, :segments, :features, :children, :vehicles, :theme
+  attr_reader :name, :width, :segments, :features, :children, :vehicles, :theme, :checkpoints
 
   def initialize(name, width, theme)
     @name = name
@@ -14,6 +14,7 @@ class RouteBuilder
     @features = []
     @children = []
     @vehicles = []
+    @checkpoints = []
   end
 
   def straight(length:, bank: 0, pitch: 0, sweep: 0, width: nil)
@@ -58,6 +59,10 @@ class RouteBuilder
     vehicle(:hostile, at, lateral, speed, half_width, weave, points)
   end
 
+  def checkpoint(at:, seconds:)
+    checkpoints << [integer(at, 1..100_000_000, "at"), integer(seconds, 1..30, "seconds")]
+  end
+
   def end_width
     segments.empty? ? width : segments.last.fetch(5)
   end
@@ -95,6 +100,11 @@ class RouteBuilder
       raise ArgumentError, "#{kind}: features must be strictly ordered and inside track" unless at > previous && at < length
       raise ArgumentError, "#{kind}: feature extends beyond course" unless lateral.abs + half_width <= width_at(at) / 2
       previous = at
+    end
+    previous_checkpoint = 0
+    checkpoints.each do |at, _seconds|
+      raise ArgumentError, "checkpoints must be strictly ordered and inside track" unless at > previous_checkpoint && at < length
+      previous_checkpoint = at
     end
     vehicles.each do |kind, at, lateral, half_width, _speed, weave, _points|
       raise ArgumentError, "#{kind}: vehicle begins outside route" unless at > 0 && at < length
@@ -177,14 +187,16 @@ class Catalog
   end
 end
 
-abort "usage: generator INPUT OUTPUT" unless ARGV.length == 2
-input, output = ARGV
+abort "usage: generator INPUT OUTPUT [NAMESPACE]" unless (2..3).cover?(ARGV.length)
+input, output, catalog_name = ARGV
+catalog_name ||= "tracks"
+abort "invalid catalog namespace" unless /\A[a-z][a-z0-9_]*\z/.match?(catalog_name)
 catalog = Catalog.new
 catalog.instance_eval(File.read(input), input, 1)
 catalog.validate!
 
-lines = ["#pragma once", "#include <array>", "namespace generated::tracks {",
-         "inline constexpr int schema_version = 6;"]
+lines = ["#pragma once", "#include <array>", "namespace generated::#{catalog_name} {",
+         "inline constexpr int schema_version = 7;"]
 catalog.routes.each_with_index do |route, index|
   lines << "inline constexpr std::array<simulation::SegmentSpec, #{route.segments.size}> segments_#{index}{{"
   route.segments.each { |row| lines << "  {#{row.join(', ')} }," }
@@ -193,6 +205,9 @@ catalog.routes.each_with_index do |route, index|
   route.features.each do |kind, *row|
     lines << "  {simulation::FeatureKind::#{kind}, #{row.join(', ')}},"
   end
+  lines << "}};"
+  lines << "inline constexpr std::array<simulation::Checkpoint, #{route.checkpoints.size}> checkpoints_#{index}{{"
+  route.checkpoints.each { |row| lines << "  {#{row.join(', ')}}," }
   lines << "}};"
   lines << "inline constexpr std::array<simulation::VehicleSpec, #{route.vehicles.size}> vehicles_#{index}{{"
   route.vehicles.each do |kind, *row|
@@ -204,7 +219,7 @@ lines << "inline constexpr std::array<simulation::RouteSpec, #{catalog.routes.si
 catalog.routes.each_with_index do |route, index|
   children = route.children.map { |name| catalog.routes.index { |child| child.name == name } }
   left, right = children.empty? ? [-1, -1] : children
-  lines << "  {\"#{route.name}\", #{route.width}, segments_#{index}, features_#{index}, #{left}, #{right}, vehicles_#{index}, simulation::Theme::#{route.theme}},"
+  lines << "  {\"#{route.name}\", #{route.width}, segments_#{index}, features_#{index}, #{left}, #{right}, vehicles_#{index}, simulation::Theme::#{route.theme}, checkpoints_#{index}},"
 end
 lines << "}};"
 lines << "}"

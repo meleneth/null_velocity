@@ -11,14 +11,19 @@
 
 int main(int argc, char** argv) {
   try {
-    const auto course = simulation::make_course();
-    simulation::Race race(course);
+    const bool handling=argc==2 && std::string_view(argv[1])=="--handling";
+    const auto course=handling ? simulation::make_handling_course() : simulation::make_course();
+    const bool practice=handling || (argc==2 && std::string_view(argv[1])=="--practice");
+    simulation::Race race(course,practice ? simulation::RunRules{} : simulation::arcade_rules);
     if (argc == 2 && std::string_view(argv[1]) == "--headless") {
-      while (race.state().phase == simulation::Phase::racing) { race.step({}); }
+      while (race.state().phase == simulation::Phase::countdown ||
+             race.state().phase == simulation::Phase::racing) { race.step({}); }
       std::cout << "ticks=" << race.state().tick << " hash="
                 << simulation::fingerprint(race.state()) << " route="
                 << course.route(race.state().route_id).name << " score="
-                << race.state().score << '\n';
+                << race.state().score << " checkpoints=" << race.state().checkpoints
+                << " remaining_ticks=" << race.state().remaining_ticks << " phase="
+                << static_cast<int>(race.state().phase) << '\n';
       return 0;
     }
 
