@@ -2,30 +2,33 @@ require "fileutils"
 require "tempfile"
 
 class RouteBuilder
-  attr_reader :name, :width, :segments, :features, :children
+  WIDTHS = { small: 16_000, medium: 24_000, big: 48_000 }.freeze
+  attr_reader :name, :width, :segments, :features, :children, :vehicles
 
   def initialize(name, width)
     @name = name
-    @width = integer(width, 4_000..40_000, "width")
-    raise ArgumentError, "width must be even in millimeters" unless width.even?
+    @width = resolve_width(width)
     @segments = []
     @features = []
     @children = []
+    @vehicles = []
   end
 
-  def straight(length:, bank: 0, pitch: 0, sweep: 0)
-    curve(length: length, turn: 0, bank: bank, pitch: pitch, sweep: sweep)
+  def straight(length:, bank: 0, pitch: 0, sweep: 0, width: nil)
+    curve(length: length, turn: 0, bank: bank, pitch: pitch, sweep: sweep, width: width)
   end
 
-  def curve(length:, turn:, bank:, pitch: 0, sweep: 0)
+  def curve(length:, turn:, bank:, pitch: 0, sweep: 0, width: nil)
     length = integer(length, 10_000..500_000, "length")
     turn = integer(turn, -120..120, "turn")
     bank = integer(bank, -65..65, "bank")
     pitch = integer(pitch, -45..45, "pitch")
     sweep = integer(sweep, 0..360, "sweep")
     previous_pitch = segments.empty? ? 0 : segments.last.fetch(3)
-    raise ArgumentError, "curve radius intersects road edge" unless Math.hypot(turn, pitch - previous_pitch) * Math::PI / 180 * width < 2 * length
-    segments << [length, turn, bank, pitch, sweep]
+    initial_width = end_width
+    target_width = width.nil? ? initial_width : resolve_width(width)
+    raise ArgumentError, "curve radius intersects road edge" unless Math.hypot(turn, pitch - previous_pitch) * Math::PI / 180 * [initial_width, target_width].max < 2 * length
+    segments << [length, turn, bank, pitch, sweep, target_width]
   end
 
   def boost(at:, lateral:, half_width:, points: 75)
@@ -38,6 +41,38 @@ class RouteBuilder
 
   def target(at:, lateral:, half_width:, points: 250)
     feature(:target, at, lateral, half_width, points)
+  end
+
+  def repair(at:, lateral:, half_width: 1_500, points: 50)
+    feature(:repair, at, lateral, half_width, points)
+  end
+
+  # Speed in millimeters per 120 Hz tick; weave is the lateral amplitude in millimeters.
+  def traffic(at:, lateral:, speed: 360, half_width: 1_100, weave: 0)
+    vehicle(:traffic, at, lateral, speed, half_width, weave, 0)
+  end
+
+  def hostile(at:, lateral:, speed: 300, half_width: 900, weave: 800, points: 500)
+    vehicle(:hostile, at, lateral, speed, half_width, weave, points)
+  end
+
+  def end_width
+    segments.empty? ? width : segments.last.fetch(5)
+  end
+
+  def width_at(distance)
+    start = 0
+    initial = width
+    segments.each do |length, _turn, _bank, _pitch, _sweep, target|
+      if distance <= start + length
+        delta = (target - initial) * (distance - start)
+        change = delta.negative? ? -((-delta) / length) : delta / length
+        return initial + change
+      end
+      start += length
+      initial = target
+    end
+    end_width
   end
 
   def fork(left:, right:)
@@ -56,22 +91,39 @@ class RouteBuilder
     previous = 0
     features.each do |kind, at, lateral, half_width, _points|
       raise ArgumentError, "#{kind}: features must be strictly ordered and inside track" unless at > previous && at < length
-      raise ArgumentError, "#{kind}: feature extends beyond course" unless lateral.abs + half_width <= width / 2
+      raise ArgumentError, "#{kind}: feature extends beyond course" unless lateral.abs + half_width <= width_at(at) / 2
       previous = at
     end
+    vehicles.each do |kind, at, lateral, half_width, _speed, weave, _points|
+      raise ArgumentError, "#{kind}: vehicle begins outside route" unless at > 0 && at < length
+      raise ArgumentError, "#{kind}: vehicle weave exceeds road width" unless lateral.abs + half_width + weave <= width_at(at) / 2
+    end
     unless children.empty?
-      _, _, bank, pitch, sweep = segments.last
+      _, _, bank, pitch, sweep, _width = segments.last
       raise ArgumentError, "#{name}: fork needs a flat, open exit" unless [bank, pitch, sweep] == [0, 0, 0]
-      raise ArgumentError, "#{name}: fork needs two equal child widths" unless width >= 8_000 && (width % 4).zero?
+      raise ArgumentError, "#{name}: fork needs two equal child widths" unless end_width >= 8_000 && (end_width % 4).zero?
     end
   end
 
   private
 
+  def resolve_width(value)
+    value = WIDTHS.fetch(value) { value }
+    result = integer(value, 4_000..64_000, "width")
+    raise ArgumentError, "width must be even in millimeters" unless result.even?
+    result
+  end
+
+  def vehicle(kind, at, lateral, speed, half_width, weave, points)
+    vehicles << [kind, integer(at, 1..100_000_000, "at"), integer(lateral, -32_000..32_000, "lateral"),
+                 integer(half_width, 300..2_500, "half_width"), integer(speed, 100..700, "speed"),
+                 integer(weave, 0..8_000, "weave"), integer(points, 0..10_000, "points")]
+  end
+
   def feature(kind, at, lateral, half_width, points)
     features << [kind, integer(at, 1..100_000_000, "at"),
-                 integer(lateral, -20_000..20_000, "lateral"),
-                 integer(half_width, 1..20_000, "half_width"), integer(points, 0..10_000, "points")]
+                 integer(lateral, -32_000..32_000, "lateral"),
+                 integer(half_width, 1..32_000, "half_width"), integer(points, 0..10_000, "points")]
   end
 
   def integer(value, range, label)
@@ -87,7 +139,7 @@ class Catalog
     @routes = []
   end
 
-  def track(name, width:, &block)
+  def track(name, width: :medium, &block)
     name = name.to_s
     raise ArgumentError, "invalid track identifier" unless /\A[a-z][a-z0-9_]*\z/.match?(name)
     raise ArgumentError, "duplicate track #{name}" if routes.any? { |route| route.name == name }
@@ -101,6 +153,7 @@ class Catalog
     raise ArgumentError, "missing track declaration" if routes.empty?
     raise ArgumentError, "too many routes" if routes.size > 256
     raise ArgumentError, "too many course features" if routes.sum { |route| route.features.size } > 1024
+    raise ArgumentError, "too many course vehicles" if routes.sum { |route| route.vehicles.size } > 128
     parents = {}
     starts = { routes.first.name => 0 }
     routes.each_with_index do |route, index|
@@ -112,7 +165,7 @@ class Catalog
         raise ArgumentError, "missing or backward route #{name}" unless child_index && child_index > index
         raise ArgumentError, "multiple parents of #{name}" if parents.key?(name)
         child = routes.fetch(child_index)
-        raise ArgumentError, "#{name}: child width must equal half of parent" unless child.width * 2 == route.width
+        raise ArgumentError, "#{name}: child width must equal half of parent" unless child.width * 2 == route.end_width
         turn = child.segments.first.fetch(1)
         raise ArgumentError, "#{name}: child must first turn away from seam" unless (side.zero? ? turn.negative? : turn.positive?)
         parents[name] = route.name
@@ -129,7 +182,7 @@ catalog.instance_eval(File.read(input), input, 1)
 catalog.validate!
 
 lines = ["#pragma once", "#include <array>", "namespace generated::tracks {",
-         "inline constexpr int schema_version = 4;"]
+         "inline constexpr int schema_version = 5;"]
 catalog.routes.each_with_index do |route, index|
   lines << "inline constexpr std::array<simulation::SegmentSpec, #{route.segments.size}> segments_#{index}{{"
   route.segments.each { |row| lines << "  {#{row.join(', ')} }," }
@@ -139,12 +192,17 @@ catalog.routes.each_with_index do |route, index|
     lines << "  {simulation::FeatureKind::#{kind}, #{row.join(', ')}},"
   end
   lines << "}};"
+  lines << "inline constexpr std::array<simulation::VehicleSpec, #{route.vehicles.size}> vehicles_#{index}{{"
+  route.vehicles.each do |kind, *row|
+    lines << "  {simulation::VehicleKind::#{kind}, #{row.join(', ')}},"
+  end
+  lines << "}};"
 end
 lines << "inline constexpr std::array<simulation::RouteSpec, #{catalog.routes.size}> routes{{"
 catalog.routes.each_with_index do |route, index|
   children = route.children.map { |name| catalog.routes.index { |child| child.name == name } }
   left, right = children.empty? ? [-1, -1] : children
-  lines << "  {\"#{route.name}\", #{route.width}, segments_#{index}, features_#{index}, #{left}, #{right}},"
+  lines << "  {\"#{route.name}\", #{route.width}, segments_#{index}, features_#{index}, #{left}, #{right}, vehicles_#{index}},"
 end
 lines << "}};"
 lines << "}"

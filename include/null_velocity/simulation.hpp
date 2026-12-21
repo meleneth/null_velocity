@@ -28,8 +28,10 @@ struct Frame {
 struct SegmentSpec {
   int length_mm, turn_degrees, bank_degrees;
   int pitch_degrees{}, sweep_degrees{}; // endpoint grade and cross-section arc
+  int width_mm{}; // endpoint width, zero inherits preceding width
 };
-enum class FeatureKind { boost, barrier, target };
+enum class FeatureKind { boost, barrier, target, repair };
+constexpr int small_width_mm=16000, medium_width_mm=24000, big_width_mm=48000;
 constexpr int max_features = 1024;
 constexpr int pulse_range_mm = 80000;
 constexpr int pulse_cooldown_ticks = 12;
@@ -48,10 +50,11 @@ public:
         std::span<const Feature> features, TrackOrigin origin = {});
   [[nodiscard]] Frame sample(double distance_mm) const;
   [[nodiscard]] bool enclosed(int distance_mm) const;
-  [[nodiscard]] int wrap_lateral(int lateral_mm) const;
+  [[nodiscard]] int wrap_lateral(int lateral_mm,int distance_mm=0) const;
   [[nodiscard]] int lateral_delta(int from_mm, int to_mm, int distance_mm) const;
   [[nodiscard]] int length_mm() const { return length_mm_; }
   [[nodiscard]] int half_width_mm() const { return width_mm_ / 2; }
+  [[nodiscard]] int half_width_mm(int distance_mm) const;
   [[nodiscard]] std::span<const Feature> features() const { return features_; }
 
 private:
@@ -60,12 +63,26 @@ private:
     int start_mm;
     Vec3 origin;
     double heading, initial_bank, initial_pitch;
-    int initial_sweep;
+    int initial_sweep, initial_width;
   };
   [[nodiscard]] const Segment& locate(double distance_mm) const;
   int width_mm_, length_mm_{};
   std::vector<Segment> segments_;
   std::vector<Feature> features_;
+};
+
+enum class VehicleKind { traffic, hostile };
+struct VehicleSpec {
+  VehicleKind kind;
+  int distance_mm, lateral_mm, half_width_mm, speed_mm_per_tick, weave_mm, points;
+};
+constexpr int max_vehicles=128;
+enum class VehiclePhase { waiting, active, escaped, destroyed };
+struct VehicleState {
+  VehiclePhase phase{VehiclePhase::waiting};
+  int distance_mm{}, previous_distance_mm{}, lateral_mm{}, previous_lateral_mm{}, age{};
+  int warning_ticks{}, cooldown{}, contact_cooldown{}, aim_lateral_mm{};
+  bool operator==(const VehicleState&) const = default;
 };
 
 // A rooted, directed split tree. Joins currently require flat, open parent exits.
@@ -75,6 +92,7 @@ struct RouteSpec {
   std::span<const SegmentSpec> segments;
   std::span<const Feature> features;
   int left{-1}, right{-1};
+  std::span<const VehicleSpec> vehicles{};
 };
 struct Route {
   std::string_view name;
@@ -82,6 +100,8 @@ struct Route {
   int parent{-1}, left{-1}, right{-1};
   int start_mm{}, offset_mm{}; // cumulative distance and lateral position at parent exit
   int feature_offset{}; // stable global index of the first authored feature
+  int vehicle_offset{};
+  std::vector<VehicleSpec> vehicles;
   [[nodiscard]] bool fork() const { return left >= 0; }
 };
 class Course {
@@ -100,7 +120,14 @@ struct Input {
   bool brake{};
   bool fire{};
 };
-enum class Phase { racing, finished };
+enum class Phase { racing, finished, wrecked };
+constexpr int part_count=6;
+constexpr unsigned all_parts=(1U<<part_count)-1U;
+struct DetachedPart {
+  std::uint64_t tick{};
+  int route_id{},distance_mm{},lateral_mm{};
+  bool operator==(const DetachedPart&) const = default;
+};
 struct State {
   std::uint64_t tick{};
   int distance_mm{}, lateral_mm{}, lateral_velocity{}; // current route coordinates
@@ -112,6 +139,11 @@ struct State {
   int shots{}, hits{}, destroyed{};
   int fire_cooldown{}, beam_ticks{}, beam_end_mm{}, beam_lateral_mm{};
   bool beam_hit{};
+  int shield{100}, hull{100}, repairs{}, traffic_impacts{}, hostile_hits{};
+  unsigned parts{all_parts};
+  int damage_flash{};
+  std::array<DetachedPart,part_count> debris{};
+  std::array<VehicleState,max_vehicles> vehicles{};
   std::array<std::uint64_t,max_features/64> destroyed_features{};
   [[nodiscard]] bool feature_destroyed(int feature_id) const;
   Phase phase{Phase::racing};
@@ -133,11 +165,17 @@ private:
   [[nodiscard]] int feature_offset() const;
   void fire_pulse();
   void mark_destroyed(int feature_id);
+  void update_vehicles();
+  void collide_vehicles(int old_distance,int old_lateral);
+  void damage(int amount,int piercing);
   State state_;
 };
 
 // Returns the first live hittable feature in range, or -1. Same query for fire and HUD.
 int pulse_target(const Track& track,const State& state,int feature_offset);
+enum class ContactKind { none, feature, traffic, hostile };
+struct PulseContact { ContactKind kind{ContactKind::none}; int index{-1},distance_mm{}; };
+PulseContact pulse_contact(const Route& route,const State& state);
 
 // Stable field-wise FNV-1a fingerprint; no padding or floating point.
 std::uint64_t fingerprint(const State& state);

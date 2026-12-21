@@ -2,6 +2,7 @@
 
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -86,18 +87,26 @@ void polygon(MeshBatch& batch, const Camera& camera, Color color,
   }
 }
 
-void strip(MeshBatch& batch, const Camera& camera, Color color,
-           const simulation::Frame& a, const simulation::Frame& b,
-           double left, double right, double height = 0.0) {
-  const double span = std::max(a.sweep_radians,b.sweep_radians)*(right-left)/a.width_m;
-  const int count = std::max(1,static_cast<int>(std::ceil(span/0.25)));
-  for (int i=0;i<count;++i) {
-    const double lo = std::lerp(left,right,static_cast<double>(i)/count);
-    const double hi = std::lerp(left,right,static_cast<double>(i+1)/count);
-    polygon(batch,camera,color,{a.surface(lo,height),a.surface(hi,height),
-                                    b.surface(hi,height),b.surface(lo,height)});
+void strip_v(MeshBatch& batch,const Camera& camera,Color color,
+             const simulation::Frame& a,const simulation::Frame& b,
+             double left_a,double right_a,double left_b,double right_b,double height=0.0) {
+  const double span=std::max(a.sweep_radians*(right_a-left_a)/a.width_m,
+                             b.sweep_radians*(right_b-left_b)/b.width_m);
+  const int count=std::max(1,static_cast<int>(std::ceil(span/0.25)));
+  for(int i=0;i<count;++i) {
+    const double t=static_cast<double>(i)/count;
+    const double u=static_cast<double>(i+1)/count;
+    polygon(batch,camera,color,{a.surface(std::lerp(left_a,right_a,t),height),
+      a.surface(std::lerp(left_a,right_a,u),height),b.surface(std::lerp(left_b,right_b,u),height),
+      b.surface(std::lerp(left_b,right_b,t),height)});
   }
 }
+void strip(MeshBatch& batch,const Camera& camera,Color color,
+           const simulation::Frame& a,const simulation::Frame& b,
+           double left,double right,double height=0.0) {
+  strip_v(batch,camera,color,a,b,left,right,left,right,height);
+}
+
 void feature(MeshBatch& batch, const Camera& camera,
              const simulation::Track& track, const simulation::Feature& item) {
   const double at = static_cast<double>(item.distance_mm);
@@ -109,6 +118,14 @@ void feature(MeshBatch& batch, const Camera& camera,
     strip(batch,camera,boost_color,back,frame,left,right,0.045);
     const double mid = (left+right)*0.5;
     strip(batch,camera,road_dark,back,frame,mid-0.12,mid+0.12,0.06);
+  } else if (item.kind==simulation::FeatureKind::repair) {
+    const double mid=(left+right)*0.5;
+    const auto back=track.sample(at-1700.0);
+    strip(batch,camera,{0.32F,0.87F,1.0F,1.0F},back,frame,left,right,0.06);
+    polygon(batch,camera,{0.85F,1.0F,1.0F,1.0F},{frame.surface(mid-0.20,1.5),
+      frame.surface(mid+0.20,1.5),frame.surface(mid+0.20,0.1),frame.surface(mid-0.20,0.1)});
+    polygon(batch,camera,{0.85F,1.0F,1.0F,1.0F},{frame.surface(left,1.0),frame.surface(right,1.0),
+      frame.surface(right,0.6),frame.surface(left,0.6)});
   } else if (item.kind==simulation::FeatureKind::target) {
     const double mid=(left+right)*0.5;
     const double radius=(right-left)*0.5;
@@ -131,6 +148,94 @@ void feature(MeshBatch& batch, const Camera& camera,
     }
   }
 }
+struct ShipPose {
+  Vec3 origin,right,up,forward;
+  Vec3 at(double x,double y,double z) const { return origin+right*x+up*y+forward*z; }
+};
+ShipPose ship_pose(const simulation::Frame& frame,double lateral) {
+  return {frame.surface(lateral),frame.surface_right(lateral),frame.surface_up(lateral),frame.forward};
+}
+void ship_part(MeshBatch& batch,const Camera& camera,const ShipPose& pose,int part) {
+  const auto p=[&](double x,double y,double z) {return pose.at(x,y,z);};
+  constexpr Color alloy{0.31F,0.58F,0.68F,1.0F};
+  constexpr Color dark{0.09F,0.18F,0.26F,1.0F};
+  if (part<2) { // swept lateral wing assemblies
+    const double sign=part==0?-1.0:1.0;
+    polygon(batch,camera,alloy,{p(sign*0.45,0.60,0.95),p(sign*1.92,0.40,-0.78),
+      p(sign*1.65,0.32,-1.35),p(sign*0.48,0.50,-1.16)});
+    polygon(batch,camera,dark,{p(sign*0.48,0.50,-1.16),p(sign*1.65,0.32,-1.35),
+      p(sign*1.65,0.18,-1.12),p(sign*0.48,0.30,-1.02)});
+    polygon(batch,camera,cyan,{p(sign*1.22,0.45,-0.28),p(sign*1.8,0.41,-0.76),
+      p(sign*1.73,0.40,-0.91),p(sign*1.1,0.46,-0.38)});
+  } else if (part<4) { // paired detachable engine nacelles
+    const double side_sign=part==2?-1.0:1.0;
+    const double x=side_sign*0.87;
+    polygon(batch,camera,dark,{p(x-0.29,0.38,-1.52),p(x+0.29,0.38,-1.52),
+      p(x+0.29,0.73,-1.52),p(x-0.29,0.73,-1.52)});
+    polygon(batch,camera,alloy,{p(x-0.29,0.73,-1.52),p(x+0.29,0.73,-1.52),
+      p(x+0.21,0.66,0.32),p(x-0.21,0.66,0.32)});
+    polygon(batch,camera,cyan,{p(x-0.20,0.45,-1.57),p(x+0.20,0.45,-1.57),
+      p(x+0.20,0.64,-1.57),p(x-0.20,0.64,-1.57)});
+  } else if (part==4) { // nose fairing
+    polygon(batch,camera,alloy,{p(-0.44,0.52,1.04),p(0.0,0.64,2.45),p(0.44,0.52,1.04),
+      p(0.0,0.83,1.02)});
+    polygon(batch,camera,cyan,{p(-0.18,0.66,1.45),p(0.0,0.65,2.35),
+      p(0.18,0.66,1.45)});
+  } else { // paired vertical stabilizers
+    for (const double x:{-0.50,0.50}) {
+      polygon(batch,camera,alloy,{p(x,0.68,-1.48),p(x,1.36,-1.16),p(x,0.75,-0.22)});
+      polygon(batch,camera,cyan,{p(x,1.36,-1.16),p(x,1.12,-0.92),p(x,0.90,-1.25)});
+    }
+  }
+}
+void player_ship(MeshBatch& batch,const Camera& camera,const ShipPose& pose,unsigned parts,int flash) {
+  const auto p=[&](double x,double y,double z) {return pose.at(x,y,z);};
+  // Structural fuselage, canopy, underside and visible engine exhaust. Frills are separate modules.
+  for(int i=0;i<simulation::part_count;++i) {
+    if ((parts&(1U<<static_cast<unsigned>(i)))!=0) { ship_part(batch,camera,pose,i); }
+  }
+  const Color hull_color=flash>0 ? Color{0.77F,0.35F,0.28F,1.0F} : Color{0.22F,0.49F,0.61F,1.0F};
+  polygon(batch,camera,{0.07F,0.13F,0.20F,1.0F},{p(-0.53,0.35,-1.46),p(0.53,0.35,-1.46),
+    p(0.43,0.44,1.22),p(-0.43,0.44,1.22)});
+  polygon(batch,camera,hull_color,{p(-0.53,0.43,-1.46),p(-0.43,0.65,1.22),
+    p(0.43,0.65,1.22),p(0.53,0.43,-1.46)});
+  polygon(batch,camera,{0.23F,0.69F,0.82F,1.0F},{p(-0.40,0.68,-0.95),p(-0.24,0.96,0.72),
+    p(0.24,0.96,0.72),p(0.40,0.68,-0.95)});
+  polygon(batch,camera,{0.03F,0.15F,0.24F,1.0F},{p(-0.29,0.83,-0.52),p(-0.18,1.03,0.48),
+    p(0.18,1.03,0.48),p(0.29,0.83,-0.52)});
+  polygon(batch,camera,cyan,{p(-0.34,0.44,-1.50),p(0.34,0.44,-1.50),
+    p(0.25,0.65,-1.50),p(-0.25,0.65,-1.50)});
+}
+void other_vehicle(MeshBatch& batch,const Camera& camera,const ShipPose& pose,
+                   const simulation::VehicleSpec& spec) {
+  const auto p=[&](double x,double y,double z) {return pose.at(x,y,z);};
+  const double half=static_cast<double>(spec.half_width_mm)/1000.0;
+  const bool traffic=spec.kind==simulation::VehicleKind::traffic;
+  const Color body=traffic ? Color{0.80F,0.66F,0.24F,1.0F} : Color{0.73F,0.17F,0.22F,1.0F};
+  const Color top=traffic ? Color{0.99F,0.86F,0.42F,1.0F} : Color{1.0F,0.39F,0.35F,1.0F};
+  const Color lamp=traffic ? Color{1.0F,0.93F,0.28F,1.0F} : Color{1.0F,0.15F,0.22F,1.0F};
+  const double front=traffic?2.4:2.0,back=traffic?-2.5:-1.4;
+  polygon(batch,camera,body,{p(-half,0.3,back),p(half,0.3,back),
+    p(half,0.86,back),p(-half,0.86,back)});
+  polygon(batch,camera,top,{p(-half,0.86,back),p(half,0.86,back),
+    p(half*(traffic?0.85:0.20),0.72,front),p(-half*(traffic?0.85:0.20),0.72,front)});
+  polygon(batch,camera,body,{p(-half,0.3,back),p(-half,0.86,back),
+    p(-half*(traffic?0.85:0.20),0.72,front),p(-half*(traffic?0.85:0.20),0.3,front)});
+  polygon(batch,camera,body,{p(half,0.3,back),p(half,0.86,back),
+    p(half*(traffic?0.85:0.20),0.72,front),p(half*(traffic?0.85:0.20),0.3,front)});
+  for(const double x:{-half*0.52,half*0.52}) {
+    polygon(batch,camera,lamp,{p(x-0.18,0.42,back-0.02),p(x+0.18,0.42,back-0.02),
+      p(x+0.18,0.65,back-0.02),p(x-0.18,0.65,back-0.02)});
+  }
+  if (traffic) {
+    // Distinct raised cargo module and warning stripe, not an enemy target.
+    polygon(batch,camera,road_dark,{p(-half*0.70,1.24,back+0.4),p(half*0.70,1.24,back+0.4),
+      p(half*0.70,1.24,front-0.5),p(-half*0.70,1.24,front-0.5)});
+    polygon(batch,camera,top,{p(-half*0.70,0.86,back+0.4),p(half*0.70,0.86,back+0.4),
+      p(half*0.70,1.24,back+0.4),p(-half*0.70,1.24,back+0.4)});
+  }
+}
+
 std::string route_label(std::string_view name) {
   std::string label(name);
   for (auto& c:label) {
@@ -346,25 +451,25 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
   for(const auto& patch:patches) {
     const auto& road=patch.route->track;
     const int start=patch.start,end=patch.end;
-    const double half=static_cast<double>(road.half_width_mm())/1000.0;
     const auto a=road.sample(static_cast<double>(start));
     const auto b=road.sample(static_cast<double>(end));
+    const double half=a.width_m*0.5,half_b=b.width_m*0.5;
     const Color edge_color=patch.route->offset_mm<0 ? orange : cyan;
-    strip(batch,camera,(start/spacing)%2==0 ? road_dark : road_light,a,b,-half,half);
+    strip_v(batch,camera,(start/spacing)%2==0 ? road_dark : road_light,a,b,-half,half,-half_b,half_b);
     if (a.sweep_radians<3.0 && b.sweep_radians<3.0 &&
         (patch.route->parent<0 || start>=12000)) {
-      strip(batch,camera,side,a,b,-half-0.40,-half);
-      strip(batch,camera,side,a,b,half,half+0.40);
+      strip_v(batch,camera,side,a,b,-half-0.40,-half,-half_b-0.40,-half_b);
+      strip_v(batch,camera,side,a,b,half,half+0.40,half_b,half_b+0.40);
     }
-    strip(batch,camera,edge_color,a,b,-half,-half+0.12,0.055);
-    strip(batch,camera,edge_color,a,b,half-0.12,half,0.055);
+    strip_v(batch,camera,edge_color,a,b,-half,-half+0.12,-half_b,-half_b+0.12,0.055);
+    strip_v(batch,camera,edge_color,a,b,half-0.12,half,half_b-0.12,half_b,0.055);
     if ((start/spacing)%3==0) {
-      strip(batch,camera,side,a,b,-half/3.0-0.035,-half/3.0+0.035,0.025);
-      strip(batch,camera,side,a,b,half/3.0-0.035,half/3.0+0.035,0.025);
+      strip_v(batch,camera,side,a,b,-half/3.0-0.035,-half/3.0+0.035,-half_b/3.0-0.035,-half_b/3.0+0.035,0.025);
+      strip_v(batch,camera,side,a,b,half/3.0-0.035,half/3.0+0.035,half_b/3.0-0.035,half_b/3.0+0.035,0.025);
     }
     if (a.sweep_radians>=0.6 && start%24000==0) {
       const auto rib = road.sample(static_cast<double>(std::min(start+350,end)));
-      strip(batch,camera,side,a,rib,-half,half,0.05);
+      strip_v(batch,camera,side,a,rib,-half,half,-rib.width_m*0.5,rib.width_m*0.5,0.05);
     }
     // Industrial portals at 48 m intervals, drawn from the same banked frame.
     if (start%48000==0 && a.sweep_radians<0.6 && (patch.route->parent<0 || start>0)) {
@@ -384,8 +489,8 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     }
     if (patch.route->fork() && road.length_mm()-start<=350000) {
       // Color-coded route guidance, with both lanes meeting their branch surface exactly.
-      strip(batch,camera,orange,a,b,-half+0.5,-half+0.72,0.075);
-      strip(batch,camera,cyan,a,b,half-0.72,half-0.5,0.075);
+      strip_v(batch,camera,orange,a,b,-half+0.5,-half+0.72,-half_b+0.5,-half_b+0.72,0.075);
+      strip_v(batch,camera,cyan,a,b,half-0.72,half-0.5,half_b-0.72,half_b-0.5,0.075);
       if ((start/spacing)%2==0) {
         strip(batch,camera,side,a,b,-0.09,0.09,0.04);
       }
@@ -393,13 +498,41 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     if (end==road.length_mm()) {
       const auto marker=road.sample(static_cast<double>(end-1000));
       if (patch.route->fork()) {
-        strip(batch,camera,orange,marker,b,-half,0.0,0.06);
-        strip(batch,camera,cyan,marker,b,0.0,half,0.06);
+        strip_v(batch,camera,orange,marker,b,-marker.width_m*0.5,0.0,-half_b,0.0,0.06);
+        strip_v(batch,camera,cyan,marker,b,0.0,marker.width_m*0.5,0.0,half_b,0.06);
       } else {
-        strip(batch,camera,boost_color,marker,b,-half,half,0.03);
+        strip_v(batch,camera,boost_color,marker,b,-marker.width_m*0.5,marker.width_m*0.5,-half_b,half_b,0.03);
       }
     }
   }
+
+  struct VehicleDraw { const simulation::VehicleSpec* spec; ShipPose pose; double depth; };
+  std::vector<VehicleDraw> moving;
+  for(const auto& route:course.routes()) {
+    for(std::size_t i=0;i<route.vehicles.size();++i) {
+      const auto& actor=state.vehicles[static_cast<std::size_t>(route.vehicle_offset)+i];
+      if (actor.phase!=simulation::VehiclePhase::active) { continue; }
+      const int relative=route.start_mm+actor.distance_mm-total;
+      if (relative < -16000 || relative > 420000) { continue; }
+      const auto pose=ship_pose(route.track.sample(static_cast<double>(actor.distance_mm)),
+                                static_cast<double>(actor.lateral_mm)/1000.0);
+      moving.push_back({&route.vehicles[i],pose,dot(pose.origin-camera.eye,camera.forward)});
+      if (&route==&active && actor.warning_ticks>0) {
+        const double aim_x=static_cast<double>(actor.aim_lateral_mm)/1000.0;
+        const Color warning=actor.warning_ticks<18 ? orange : Color{0.8F,0.35F,0.06F,1.0F};
+        for(int at=static_cast<int>(distance_mm)+4000;at<actor.distance_mm;at+=6000) {
+          const auto a=track.sample(static_cast<double>(at));
+          const auto b=track.sample(static_cast<double>(std::min(at+2200,actor.distance_mm)));
+          strip(batch,camera,warning,a,b,aim_x-1.1,aim_x-0.88,0.07);
+          strip(batch,camera,warning,a,b,aim_x+0.88,aim_x+1.1,0.07);
+        }
+      }
+    }
+  }
+  std::stable_sort(moving.begin(),moving.end(),[](const VehicleDraw& a,const VehicleDraw& b) {
+    return a.depth>b.depth;
+  });
+  for(const auto& vehicle:moving) { other_vehicle(batch,camera,vehicle.pose,*vehicle.spec); }
 
   if (state.beam_ticks>0 && state.route_id==position.route_id &&
       static_cast<double>(state.beam_end_mm)>distance_mm+1800.0) {
@@ -420,18 +553,23 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     }
   }
 
-  // Original low-poly hovercraft, constructed in track-local coordinates.
-  const auto hull = [&](double x,double y,double z) {
-    return frame.surface(lateral,y)+frame.surface_right(lateral)*x+frame.forward*z;
-  };
-  polygon(batch,camera,{0.05F,0.14F,0.22F,1.0F},
-          {hull(0,0.68,2.1),hull(-1.3,0.48,-0.9),hull(0,0.45,-1.6),hull(1.3,0.48,-0.9)});
-  polygon(batch,camera,{0.28F,0.56F,0.68F,1.0F},
-          {hull(0,0.68,2.1),hull(-0.66,0.79,-0.9),hull(0,1.15,-0.65),hull(0.66,0.79,-0.9)});
-  polygon(batch,camera,cyan,{hull(-1.3,0.48,-0.9),hull(-0.65,0.55,-0.9),
-                                  hull(-0.65,0.55,-1.1),hull(-1.2,0.48,-1.1)});
-  polygon(batch,camera,cyan,{hull(1.3,0.48,-0.9),hull(0.65,0.55,-0.9),
-                                  hull(0.65,0.55,-1.1),hull(1.2,0.48,-1.1)});
+  // Detached parts retain the authored shape and fly away from the impact frame.
+  for(int i=0;i<simulation::part_count;++i) {
+    const auto& debris=state.debris[static_cast<std::size_t>(i)];
+    if (debris.tick==0 || state.tick-debris.tick>95) { continue; }
+    const auto& debris_track=course.route(debris.route_id).track;
+    auto pose=ship_pose(debris_track.sample(static_cast<double>(debris.distance_mm)),
+                        static_cast<double>(debris.lateral_mm)/1000.0);
+    const double age=static_cast<double>(state.tick-debris.tick)/simulation::tick_rate;
+    const double sign=i%2==0 ? -1.0 : 1.0;
+    pose.origin=pose.origin+pose.right*(sign*age*7.0)+pose.up*(age*2.2)-pose.forward*(age*8.0);
+    const Vec3 r=pose.right;
+    const Vec3 u=pose.up;
+    pose.right=r*std::cos(age*9.0)+u*std::sin(age*9.0);
+    pose.up=u*std::cos(age*9.0)-r*std::sin(age*9.0);
+    ship_part(batch,camera,pose,i);
+  }
+  player_ship(batch,camera,ship_pose(frame,lateral),state.parts,state.damage_flash);
 
   batch.draw(renderer_);
   SDL_SetRenderDrawColor(renderer_,225,243,250,255);
@@ -453,19 +591,46 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
                 state.score,std::max(1,state.combo),state.hits);
   hud_text(renderer_,12.0F,54.0F,line.data(),255,225,135);
   if (state.phase==simulation::Phase::racing) {
-    const int lock=simulation::pulse_target(current_route.track,state,current_route.feature_offset);
-    const std::string status=state.fire_cooldown>0 ? (lock>=0 ? "TARGET IN RANGE / RECHARGING" : "PULSE RECHARGING") :
-      (lock>=0 ? "TARGET IN RANGE / FIRE" : "PULSE READY / 80 M RANGE");
+    const auto contact=simulation::pulse_contact(current_route,state);
+    const bool traffic=contact.kind==simulation::ContactKind::traffic;
+    const bool lock=contact.kind==simulation::ContactKind::hostile ||
+                    contact.kind==simulation::ContactKind::feature;
+    const std::string status=traffic ? "INVULNERABLE TRAFFIC - DODGE" :
+      (lock ? "TARGET IN RANGE / FIRE" : (state.fire_cooldown>0 ? "PULSE RECHARGING" : "PULSE READY / 80 M RANGE"));
     centered_text(renderer_,0.0F,h*0.5F-32.0F,w*0.5F,status,
-                  lock>=0 ? 255 : 115,lock>=0 ? 162 : 225,lock>=0 ? 64 : 245);
+                  (traffic||lock) ? 255 : 115,(traffic||lock) ? 162 : 225,(traffic||lock) ? 64 : 245);
+  }
+  const float logical_width=w*0.5F;
+  if (logical_width>=540.0F) {
+    const float x=logical_width-152.0F;
+    std::snprintf(line.data(),line.size(),"SHIELD %03d",state.shield);
+    hud_text(renderer_,x,12.0F,line.data(),94,222,255);
+    hud_rect(renderer_,x,24.0F,140.0F,4.0F,20,39,51);
+    hud_rect(renderer_,x,24.0F,140.0F*static_cast<float>(state.shield)/100.0F,4.0F,94,222,255);
+    std::snprintf(line.data(),line.size(),"HULL %03d / %d PARTS",state.hull,std::popcount(state.parts));
+    hud_text(renderer_,x,34.0F,line.data(),255,181,110);
+    hud_rect(renderer_,x,46.0F,140.0F,4.0F,53,28,23);
+    hud_rect(renderer_,x,46.0F,140.0F*static_cast<float>(state.hull)/100.0F,4.0F,255,181,110);
+  } else {
+    std::snprintf(line.data(),line.size(),"SHIELD %d / HULL %d",state.shield,state.hull);
+    hud_text(renderer_,12.0F,66.0F,line.data(),255,181,110);
+  }
+  bool threatened=false;
+  for (std::size_t i=0;i<current_route.vehicles.size();++i) {
+    const auto& actor=state.vehicles[static_cast<std::size_t>(current_route.vehicle_offset)+i];
+    threatened=threatened || (actor.phase==simulation::VehiclePhase::active && actor.warning_ticks>0);
+  }
+  if (threatened && state.phase==simulation::Phase::racing) {
+    centered_text(renderer_,0.0F,h*0.5F-48.0F,logical_width,"INCOMING FIRE - CHANGE LANE",255,92,60);
   }
   fork_hud(renderer_,course,state,w*0.5F);
   if (state.boost_ticks>0) {
     SDL_SetRenderDrawColor(renderer_,80,255,160,255);
     SDL_RenderDebugText(renderer_,12.0F,66.0F,"BOOST ACTIVE");
   }
-  if (state.phase==simulation::Phase::finished) {
-    std::snprintf(line.data(),line.size(),"COURSE COMPLETE  |  SCORE %d  |  %d/%d HITS",
+  if (state.phase==simulation::Phase::finished || state.phase==simulation::Phase::wrecked) {
+    std::snprintf(line.data(),line.size(),"%s  |  SCORE %d  |  %d/%d HITS",
+                  state.phase==simulation::Phase::finished ? "COURSE COMPLETE" : "CRAFT WRECKED",
                   state.score,state.hits,state.shots);
     centered_text(renderer_,0.0F,100.0F,w*0.5F,line.data(),120,245,180);
     centered_text(renderer_,0.0F,114.0F,w*0.5F,"R / START TO RESTART");

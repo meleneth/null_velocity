@@ -14,7 +14,7 @@ int main(int argc, char** argv) {
     const auto course = simulation::make_course();
     simulation::Race race(course);
     if (argc == 2 && std::string_view(argv[1]) == "--headless") {
-      while (race.state().phase != simulation::Phase::finished) { race.step({}); }
+      while (race.state().phase == simulation::Phase::racing) { race.step({}); }
       std::cout << "ticks=" << race.state().tick << " hash="
                 << simulation::fingerprint(race.state()) << " route="
                 << course.route(race.state().route_id).name << " score="

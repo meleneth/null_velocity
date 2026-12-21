@@ -118,13 +118,13 @@ TEST_CASE("enclosed sections close exactly and expose continuous surface frames"
   REQUIRE(track.enclosed(1020000));
   REQUIRE_FALSE(track.enclosed(1020001));
   const auto frame = track.sample(600000.0);
-  const auto delta = frame.surface(-8.0)-frame.surface(8.0);
+  const auto delta = frame.surface(-12.0)-frame.surface(12.0);
   REQUIRE(dot(delta,delta)<1e-20);
-  const auto up_delta = frame.surface_up(-8.0)-frame.surface_up(8.0);
+  const auto up_delta = frame.surface_up(-12.0)-frame.surface_up(12.0);
   REQUIRE(dot(up_delta,up_delta)<1e-20);
-  REQUIRE(dot(frame.surface_up(0),frame.surface_up(8.0)) < -0.999999);
-  REQUIRE(track.lateral_delta(7900,-7900,600000)==200);
-  REQUIRE(track.lateral_delta(7900,-7900,200000)==-15800);
+  REQUIRE(dot(frame.surface_up(0),frame.surface_up(12.0)) < -0.999999);
+  REQUIRE(track.lateral_delta(11900,-11900,600000)==200);
+  REQUIRE(track.lateral_delta(11900,-11900,200000)==-23800);
   REQUIRE(std::abs(track.sample(300000.0).center.y)>1.0);
 }
 
@@ -135,7 +135,7 @@ TEST_CASE("continuous steering wraps around the closed conduit") {
   const Track track(16000,segments,{});
   Race race(track);
   bool wrapped = false;
-  for(int i=0;i<1500 && race.state().phase!=Phase::finished;++i) {
+  for(int i=0;i<1500 && race.state().phase==Phase::racing;++i) {
     const auto previous = race.state();
     race.step({steering_max,false});
     const auto& current = race.state();
@@ -164,9 +164,9 @@ TEST_CASE("fork child entrances exactly partition the parent exit") {
   const auto exit=parent.track.sample(static_cast<double>(parent.track.length_mm()));
   const auto left_entrance=left.track.sample(0.0);
   const auto right_entrance=right.track.sample(0.0);
-  const auto left_delta=exit.surface(-8.0)-left_entrance.surface(-4.0);
-  const auto right_delta=exit.surface(8.0)-right_entrance.surface(4.0);
-  const auto seam=left_entrance.surface(4.0)-right_entrance.surface(-4.0);
+  const auto left_delta=exit.surface(-24.0)-left_entrance.surface(-12.0);
+  const auto right_delta=exit.surface(24.0)-right_entrance.surface(12.0);
+  const auto seam=left_entrance.surface(12.0)-right_entrance.surface(-12.0);
   REQUIRE(dot(left_delta,left_delta)<1e-20);
   REQUIRE(dot(right_delta,right_delta)<1e-20);
   REQUIRE(dot(seam,seam)<1e-20);
@@ -177,7 +177,7 @@ TEST_CASE("physical lane choice selects a distinct route and preserves cumulativ
   for(const int direction : {-1,1}) {
     Race race(course);
     State before{}, after{};
-    for(int i=0;i<10000 && race.state().phase!=Phase::finished;++i) {
+    for(int i=0;i<10000 && race.state().phase==Phase::racing;++i) {
       const auto previous=race.state();
       const int steering=previous.route_id==0 && previous.distance_mm>1470000 ?
                          direction*steering_max : 0;
@@ -256,4 +256,47 @@ TEST_CASE("firing is deterministic across route feature offsets") {
   REQUIRE(a.score>500);
   REQUIRE(course.route(1).feature_offset>0);
   REQUIRE(course.route(2).feature_offset>course.route(1).feature_offset);
+}
+
+TEST_CASE("variable width interpolates and fork children inherit the exit width") {
+  const auto course=make_course();
+  const auto& track=course.route(0).track;
+  REQUIRE(track.half_width_mm(0)==12000);
+  REQUIRE(track.half_width_mm(360000)==24000);
+  REQUIRE(track.half_width_mm(530000)==12000);
+  REQUIRE(track.half_width_mm(track.length_mm())==24000);
+  REQUIRE(course.route(1).track.half_width_mm(0)==12000);
+  REQUIRE(course.route(1).track.half_width_mm(220000)==8000);
+  REQUIRE(std::abs(track.sample(250000.0).width_m-36.0)<1e-10);
+}
+TEST_CASE("invulnerable traffic blocks pulses and contact damages the hull") {
+  const std::array segments{SegmentSpec{100000,0,0}};
+  const std::array vehicles{VehicleSpec{VehicleKind::traffic,10000,0,1000,100,0,0}};
+  const std::array routes{RouteSpec{"root",24000,segments,{},-1,-1,vehicles}};
+  const Course course(routes);
+  Race race(course);
+  race.step({0,false,true});
+  REQUIRE(race.state().shots==1);
+  REQUIRE(race.state().hits==0);
+  REQUIRE(race.state().vehicles[0].phase==VehiclePhase::active);
+  for (int i=0;i<1000 && race.state().traffic_impacts==0;++i) { race.step({0,false,true}); }
+  REQUIRE(race.state().traffic_impacts==1);
+  REQUIRE(race.state().hull<100);
+  REQUIRE(race.state().shield<100);
+  REQUIRE(race.state().vehicles[0].phase==VehiclePhase::active);
+  REQUIRE(race.state().destroyed==0);
+}
+TEST_CASE("impacts detach structural modules and repair does not regrow them") {
+  const std::array segments{SegmentSpec{100000,0,0}};
+  const std::array features{Feature{FeatureKind::barrier,10000,0,1000},
+                            Feature{FeatureKind::barrier,20000,0,1000},
+                            Feature{FeatureKind::repair,30000,0,1000,50}};
+  const Track track(24000,segments,features);
+  Race race(track);
+  for (int i=0;i<3000 && race.state().repairs==0;++i) { race.step({}); }
+  REQUIRE(race.state().repairs==1);
+  REQUIRE(race.state().hull==100);
+  REQUIRE(race.state().parts!=all_parts);
+  REQUIRE(race.state().debris[0].tick>0);
+  REQUIRE(race.state().feature_destroyed(2));
 }

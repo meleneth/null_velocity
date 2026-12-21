@@ -62,14 +62,15 @@ Vec3 Frame::surface_up(double lateral) const {
 Track::Track(int width_mm, std::span<const SegmentSpec> segments,
              std::span<const Feature> features, TrackOrigin anchor)
     : width_mm_(width_mm), features_(features.begin(), features.end()) {
-  if (width_mm < 4000 || width_mm > 40000 || width_mm%2 != 0 || segments.empty()) {
+  if (width_mm < 4000 || width_mm > 64000 || width_mm%2 != 0 || segments.empty()) {
     throw std::invalid_argument("invalid track width or empty track");
   }
   Vec3 origin = anchor.center;
   double heading = anchor.heading, bank = 0.0, pitch = 0.0;
-  int sweep = 0;
+  int sweep = 0, current_width=width_mm;
   for (const auto& spec : segments) {
     const double turn = static_cast<double>(spec.turn_degrees) * radians;
+    const int next_width=spec.width_mm==0 ? current_width : spec.width_mm;
     const double next_pitch = static_cast<double>(spec.pitch_degrees)*radians;
     const double climb = next_pitch-pitch;
     if (spec.length_mm < 10000 || spec.length_mm > 500000 ||
@@ -77,12 +78,14 @@ Track::Track(int width_mm, std::span<const SegmentSpec> segments,
         spec.bank_degrees < -65 || spec.bank_degrees > 65 ||
         spec.pitch_degrees < -45 || spec.pitch_degrees > 45 ||
         spec.sweep_degrees < 0 || spec.sweep_degrees > 360 ||
-        std::hypot(turn,climb) * static_cast<double>(width_mm) >=
+        next_width<4000 || next_width>64000 || next_width%2!=0 ||
+        std::hypot(turn,climb) * static_cast<double>(std::max(current_width,next_width)) >=
             2.0 * static_cast<double>(spec.length_mm) ||
         length_mm_ > 100000000 - spec.length_mm) {
       throw std::invalid_argument("invalid track segment");
     }
-    segments_.push_back({spec, length_mm_, origin, heading, bank, pitch, sweep});
+    segments_.push_back({spec, length_mm_, origin, heading, bank, pitch, sweep,current_width});
+    current_width=next_width;
     origin = advance(origin, heading, turn, pitch, climb,
                      static_cast<double>(spec.length_mm)/1000.0, 1.0);
     pitch = next_pitch;
@@ -94,10 +97,11 @@ Track::Track(int width_mm, std::span<const SegmentSpec> segments,
   if (features_.size()>static_cast<std::size_t>(max_features)) { throw std::invalid_argument("too many features"); }
   int previous = 0;
   for (const auto& feature : features_) {
+    const int half=half_width_mm(feature.distance_mm);
     if (feature.distance_mm <= previous || feature.distance_mm >= length_mm_ || feature.points<0 || feature.points>10000 ||
-        feature.half_width_mm <= 0 || feature.half_width_mm > half_width_mm() ||
-        feature.lateral_mm < -half_width_mm() + feature.half_width_mm ||
-        feature.lateral_mm > half_width_mm() - feature.half_width_mm) {
+        feature.half_width_mm <= 0 || feature.half_width_mm > half ||
+        feature.lateral_mm < -half + feature.half_width_mm ||
+        feature.lateral_mm > half - feature.half_width_mm) {
       throw std::invalid_argument("invalid or unordered track feature");
     }
     previous = feature.distance_mm;
@@ -120,16 +124,26 @@ bool Track::enclosed(int distance_mm) const {
   return segment.initial_sweep == 360 && segment.spec.sweep_degrees == 360;
 }
 
-int Track::wrap_lateral(int lateral_mm) const {
-  int result = lateral_mm % width_mm_;
-  if (result >= half_width_mm()) { result -= width_mm_; }
-  if (result < -half_width_mm()) { result += width_mm_; }
+int Track::half_width_mm(int distance_mm) const {
+  const int distance=std::clamp(distance_mm,0,length_mm_);
+  const auto& segment=locate(static_cast<double>(distance));
+  const int target=segment.spec.width_mm==0 ? segment.initial_width : segment.spec.width_mm;
+  const auto change=static_cast<std::int64_t>(target-segment.initial_width)*
+                    (distance-segment.start_mm)/segment.spec.length_mm;
+  return (segment.initial_width+static_cast<int>(change))/2;
+}
+int Track::wrap_lateral(int lateral_mm,int distance_mm) const {
+  const int half=half_width_mm(distance_mm);
+  const int width=2*half;
+  int result=lateral_mm%width;
+  if (result>=half) { result-=width; }
+  if (result<-half) { result+=width; }
   return result;
 }
 
 int Track::lateral_delta(int from_mm, int to_mm, int distance_mm) const {
   const int delta = to_mm - from_mm;
-  return enclosed(distance_mm) ? wrap_lateral(delta) : delta;
+  return enclosed(distance_mm) ? wrap_lateral(delta,distance_mm) : delta;
 }
 
 Frame Track::sample(double distance_mm) const {
@@ -154,7 +168,8 @@ Frame Track::sample(double distance_mm) const {
                   static_cast<double>(segment.spec.length_mm)/1000.0, t),
           forward, flat_right * std::cos(bank) + vertical * std::sin(bank),
           vertical * std::cos(bank) - flat_right * std::sin(bank),
-          sweep, static_cast<double>(width_mm_)/1000.0};
+          sweep, std::lerp(static_cast<double>(segment.initial_width),
+            static_cast<double>(segment.spec.width_mm==0 ? segment.initial_width : segment.spec.width_mm),t)/1000.0};
 }
 
 Course::Course(std::span<const RouteSpec> specs) {
@@ -176,17 +191,19 @@ Course::Course(std::span<const RouteSpec> specs) {
       throw std::invalid_argument("invalid fork references: routes must be parent-before-child");
     }
     const auto& exit = spec.segments.back();
+    int exit_width=spec.width_mm;
+    for (const auto& segment:spec.segments) { if (segment.width_mm!=0) { exit_width=segment.width_mm; } }
     if (exit.bank_degrees!=0 || exit.pitch_degrees!=0 || exit.sweep_degrees!=0 ||
-        spec.width_mm<8000 || spec.width_mm%4!=0) {
+        exit_width<8000 || exit_width%4!=0) {
       throw std::invalid_argument("fork requires flat open exit and two equal-width children");
     }
     for (const int child : {spec.left,spec.right}) {
       const auto index = static_cast<std::size_t>(child);
-      if (parents[index]!=-1 || specs[index].width_mm!=spec.width_mm/2) {
+      if (parents[index]!=-1 || specs[index].width_mm!=exit_width/2) {
         throw std::invalid_argument("route has multiple parents or incorrect fork width");
       }
       parents[index]=i;
-      offsets[index]=child==spec.left ? -spec.width_mm/4 : spec.width_mm/4;
+      offsets[index]=child==spec.left ? -exit_width/4 : exit_width/4;
       const auto& child_segments=specs[index].segments;
       if (child_segments.empty() ||
           (child==spec.left ? child_segments.front().turn_degrees>=0 :
@@ -196,7 +213,7 @@ Course::Course(std::span<const RouteSpec> specs) {
     }
   }
   routes_.reserve(specs.size());
-  int feature_offset=0;
+  int feature_offset=0,vehicle_offset=0;
   for (int i=0;i<count;++i) {
     const auto index=static_cast<std::size_t>(i);
     const auto& spec=specs[index];
@@ -215,8 +232,25 @@ Course::Course(std::span<const RouteSpec> specs) {
     if (spec.features.size()>static_cast<std::size_t>(max_features-feature_offset)) {
       throw std::invalid_argument("too many course features");
     }
+    if (spec.vehicles.size()>static_cast<std::size_t>(max_vehicles-vehicle_offset)) {
+      throw std::invalid_argument("too many course vehicles");
+    }
     routes_.push_back({spec.name,Track(spec.width_mm,spec.segments,spec.features,anchor),
-                       parent,spec.left,spec.right,start,offsets[index],feature_offset});
+                       parent,spec.left,spec.right,start,offsets[index],feature_offset,vehicle_offset,
+                       std::vector<VehicleSpec>(spec.vehicles.begin(),spec.vehicles.end())});
+    const auto& built=routes_.back();
+    for (const auto& vehicle:built.vehicles) {
+      if (vehicle.distance_mm<=0 || vehicle.distance_mm>=built.track.length_mm() ||
+          vehicle.speed_mm_per_tick<100 || vehicle.speed_mm_per_tick>700 ||
+          vehicle.half_width_mm<300 || vehicle.half_width_mm>2500 ||
+          vehicle.weave_mm<0 || vehicle.weave_mm>8000 ||
+          vehicle.points<0 || vehicle.points>10000 ||
+          std::abs(static_cast<std::int64_t>(vehicle.lateral_mm))+vehicle.half_width_mm+
+          vehicle.weave_mm>built.track.half_width_mm(vehicle.distance_mm)) {
+        throw std::invalid_argument("invalid vehicle encounter");
+      }
+    }
+    vehicle_offset+=static_cast<int>(spec.vehicles.size());
     feature_offset+=static_cast<int>(spec.features.size());
     if (routes_.back().track.length_mm()>100000000-start) {
       throw std::invalid_argument("course path too long");
@@ -227,7 +261,7 @@ const Route& Course::route(int id) const {
   return routes_.at(static_cast<std::size_t>(id));
 }
 Course make_course() {
-  static_assert(generated::tracks::schema_version == 4);
+  static_assert(generated::tracks::schema_version == 5);
   return Course(generated::tracks::routes);
 }
 const Track& Race::active_track() const {
@@ -245,13 +279,129 @@ int pulse_target(const Track& track,const State& state,int offset) {
   int index=0;
   for (const auto& item:track.features()) {
     const int id=offset+index++;
-    if (item.distance_mm<=state.distance_mm || item.kind==FeatureKind::boost ||
+    if (item.distance_mm<=state.distance_mm || (item.kind==FeatureKind::boost || item.kind==FeatureKind::repair) ||
         state.feature_destroyed(id)) { continue; }
     if (item.distance_mm-state.distance_mm>pulse_range_mm) { break; }
     const int delta=track.lateral_delta(state.lateral_mm,item.lateral_mm,item.distance_mm);
     if (std::abs(delta)<=item.half_width_mm+200) { return index-1; }
   }
   return -1;
+}
+
+PulseContact pulse_contact(const Route& route,const State& state) {
+  PulseContact result{};
+  result.distance_mm=std::min(route.track.length_mm(),state.distance_mm+pulse_range_mm);
+  const int fixed_hit=pulse_target(route.track,state,route.feature_offset);
+  if (fixed_hit>=0) {
+    result={ContactKind::feature,fixed_hit,route.track.features()[static_cast<std::size_t>(fixed_hit)].distance_mm};
+  }
+  for (std::size_t i=0;i<route.vehicles.size();++i) {
+    const auto& spec=route.vehicles[i];
+    const auto& actor=state.vehicles[static_cast<std::size_t>(route.vehicle_offset)+i];
+    if (actor.phase!=VehiclePhase::active || actor.distance_mm<=state.distance_mm ||
+        actor.distance_mm>result.distance_mm) { continue; }
+    if (std::abs(route.track.lateral_delta(state.lateral_mm,actor.lateral_mm,actor.distance_mm))>
+        spec.half_width_mm+200) { continue; }
+    result={spec.kind==VehicleKind::traffic ? ContactKind::traffic : ContactKind::hostile,
+            static_cast<int>(i),actor.distance_mm};
+  }
+  return result;
+}
+
+void Race::damage(int amount,int piercing) {
+  auto& s=state_;
+  const int shield_loss=std::min(s.shield,amount-std::min(amount,piercing));
+  s.shield-=shield_loss;
+  s.hull=std::max(0,s.hull-(amount-shield_loss));
+  s.damage_flash=36;
+  s.combo=0;
+  s.combo_ticks=0;
+  s.score=std::max(0,s.score-100);
+  // Each threshold permanently removes one separately rendered module.
+  constexpr std::array thresholds{90,75,60,45,30,15};
+  for (int i=0;i<part_count;++i) {
+    const unsigned bit=1U<<static_cast<unsigned>(i);
+    if ((s.parts&bit)!=0 && s.hull<=thresholds[static_cast<std::size_t>(i)]) {
+      s.parts&=~bit;
+      s.debris[static_cast<std::size_t>(i)]={s.tick,s.route_id,s.distance_mm,s.lateral_mm};
+    }
+  }
+  if (s.hull==0) { s.phase=Phase::wrecked; s.beam_ticks=0; }
+}
+
+void Race::update_vehicles() {
+  if (!course_) { return; }
+  auto& s=state_;
+  const auto& route=course_->route(s.route_id);
+  for (std::size_t i=0;i<route.vehicles.size();++i) {
+    const auto& spec=route.vehicles[i];
+    const auto id=static_cast<std::size_t>(route.vehicle_offset)+i;
+    auto& actor=s.vehicles[id];
+    if (actor.phase==VehiclePhase::waiting && s.distance_mm+180000>=spec.distance_mm) {
+      actor.phase=VehiclePhase::active;
+      actor.distance_mm=spec.distance_mm;
+      actor.lateral_mm=spec.lateral_mm;
+    }
+    if (actor.phase!=VehiclePhase::active) { continue; }
+    actor.previous_distance_mm=actor.distance_mm;
+    actor.previous_lateral_mm=actor.lateral_mm;
+    actor.distance_mm=std::min(route.track.length_mm(),actor.distance_mm+spec.speed_mm_per_tick);
+    if (actor.distance_mm==route.track.length_mm()) { actor.phase=VehiclePhase::escaped; continue; }
+    ++actor.age;
+    const int wave=(actor.age+static_cast<int>(id)*31)%240;
+    const int triangle=wave<120 ? wave*2-120 : 360-wave*2;
+    const int limit=std::max(0,route.track.half_width_mm(actor.distance_mm)-spec.half_width_mm);
+    actor.lateral_mm=std::clamp(spec.lateral_mm+spec.weave_mm*triangle/120,-limit,limit);
+    if (actor.contact_cooldown>0) { --actor.contact_cooldown; }
+    if (spec.kind!=VehicleKind::hostile) { continue; }
+    const int ahead=actor.distance_mm-s.distance_mm;
+    if (actor.cooldown>0) { --actor.cooldown; }
+    if (actor.warning_ticks>0) {
+      if (--actor.warning_ticks==0) {
+        actor.cooldown=180;
+        if (ahead>4000 && ahead<160000 &&
+            std::abs(route.track.lateral_delta(s.lateral_mm,actor.aim_lateral_mm,s.distance_mm))<=1200) {
+          ++s.hostile_hits;
+          damage(18,0);
+          if (s.phase==Phase::wrecked) { return; }
+        }
+      }
+    } else if (actor.cooldown==0 && ahead>30000 && ahead<160000) {
+      actor.warning_ticks=48;
+      actor.aim_lateral_mm=s.lateral_mm;
+    }
+  }
+}
+
+void Race::collide_vehicles(int old_distance,int old_lateral) {
+  if (!course_) { return; }
+  auto& s=state_;
+  const auto& route=course_->route(s.route_id);
+  for (std::size_t i=0;i<route.vehicles.size();++i) {
+    const auto& spec=route.vehicles[i];
+    auto& actor=s.vehicles[static_cast<std::size_t>(route.vehicle_offset)+i];
+    if (actor.phase!=VehiclePhase::active || actor.contact_cooldown>0) { continue; }
+    const int before=actor.previous_distance_mm-old_distance;
+    const int after=actor.distance_mm-s.distance_mm;
+    if (std::min(before,after)>1100 || std::max(before,after)<-1100) { continue; }
+    const int delta=before-after;
+    const int fraction=delta==0 ? 1000 : std::clamp(before*1000/delta,0,1000);
+    const int player_x=old_lateral+route.track.lateral_delta(old_lateral,s.lateral_mm,s.distance_mm)*fraction/1000;
+    const int actor_x=actor.previous_lateral_mm+(actor.lateral_mm-actor.previous_lateral_mm)*fraction/1000;
+    if (std::abs(route.track.lateral_delta(player_x,actor_x,s.distance_mm))>
+        spec.half_width_mm+vehicle_half_width) { continue; }
+    ++s.impacts;
+    if (spec.kind==VehicleKind::traffic) {
+      ++s.traffic_impacts;
+      actor.contact_cooldown=90; // persistent, invulnerable traffic
+    } else {
+      actor.phase=VehiclePhase::destroyed;
+    }
+    s.speed_mm_per_tick=std::max(100,s.speed_mm_per_tick/2);
+    s.boost_ticks=0;
+    damage(28,8);
+    if (s.phase==Phase::wrecked) { return; }
+  }
 }
 
 int Race::feature_offset() const {
@@ -271,23 +421,39 @@ void Race::fire_pulse() {
   s.beam_end_mm=std::min(track.length_mm(),s.distance_mm+pulse_range_mm);
   s.beam_hit=false;
   ++s.shots;
-  const int hit=pulse_target(track,s,feature_offset());
-  if (hit<0) { return; }
-  const auto& item=track.features()[static_cast<std::size_t>(hit)];
-  mark_destroyed(feature_offset()+hit);
-  s.beam_end_mm=item.distance_mm;
+  const int fixed_hit=pulse_target(track,s,feature_offset());
+  const auto contact=course_ ? pulse_contact(course_->route(s.route_id),s) :
+    (fixed_hit<0 ? PulseContact{} : PulseContact{ContactKind::feature,fixed_hit,
+      track.features()[static_cast<std::size_t>(fixed_hit)].distance_mm});
+  if (contact.kind==ContactKind::none) { return; }
+  s.beam_end_mm=contact.distance_mm;
+  if (contact.kind==ContactKind::traffic) { return; } // blocks the pulse but cannot be damaged
+  int points=0;
+  if (contact.kind==ContactKind::hostile) {
+    const auto& route=course_->route(s.route_id);
+    const auto index=static_cast<std::size_t>(contact.index);
+    s.vehicles[static_cast<std::size_t>(route.vehicle_offset)+index].phase=VehiclePhase::destroyed;
+    points=route.vehicles[index].points;
+  } else {
+    const auto& item=track.features()[static_cast<std::size_t>(contact.index)];
+    mark_destroyed(feature_offset()+contact.index);
+    points=item.points;
+  }
   s.beam_hit=true;
   ++s.hits;
   ++s.destroyed;
   s.combo=std::min(5,s.combo+1);
   s.combo_ticks=tick_rate*4;
-  s.score+=item.points*s.combo;
+  s.score+=points*s.combo;
 }
 
 void Race::step(Input input) {
   if (state_.phase == Phase::finished) { return; }
   auto& s = state_;
   ++s.tick;
+  if (s.damage_flash>0) { --s.damage_flash; }
+  update_vehicles();
+  if (s.phase==Phase::wrecked) { return; }
   if (s.combo_ticks>0 && --s.combo_ticks==0) { s.combo=0; }
   if (s.fire_cooldown>0) { --s.fire_cooldown; }
   if (s.beam_ticks>0) { --s.beam_ticks; }
@@ -309,6 +475,7 @@ void Race::step(Input input) {
   const int first = std::min(travel,active_track().length_mm()-s.distance_mm);
   const int first_lateral = lateral*first/travel;
   traverse(first,first_lateral);
+  if (s.phase==Phase::wrecked) { return; }
   if (s.distance_mm==active_track().length_mm()) {
     const auto* route = course_ ? &course_->route(s.route_id) : nullptr;
     if (route && route->fork()) {
@@ -317,7 +484,7 @@ void Race::step(Input input) {
       s.route_id=next;
       s.distance_mm=0;
       s.beam_ticks=0;
-      const int edge=child.track.half_width_mm()-vehicle_half_width;
+      const int edge=child.track.half_width_mm(0)-vehicle_half_width;
       s.lateral_mm=std::clamp(s.lateral_mm-child.offset_mm,-edge,edge);
       if (travel>first) { traverse(travel-first,lateral-first_lateral); }
     } else {
@@ -334,12 +501,12 @@ void Race::traverse(int travel_mm,int lateral_mm) {
   const auto& track=active_track();
   const int old_lateral=s.lateral_mm;
   const int old_distance=s.distance_mm;
-  const int edge=track.half_width_mm()-vehicle_half_width;
   const int proposed=old_lateral+lateral_mm;
   s.distance_mm=std::min(track.length_mm(),old_distance+travel_mm);
+  const int edge=track.half_width_mm(s.distance_mm)-vehicle_half_width;
   s.total_distance_mm+=s.distance_mm-old_distance;
   const bool closed=track.enclosed(s.distance_mm);
-  s.lateral_mm=closed ? track.wrap_lateral(proposed) : std::clamp(proposed,-edge,edge);
+  s.lateral_mm=closed ? track.wrap_lateral(proposed,s.distance_mm) : std::clamp(proposed,-edge,edge);
   if (!closed && s.lateral_mm!=proposed) {
     s.lateral_velocity=0;
     s.speed_mm_per_tick=std::max(100,s.speed_mm_per_tick-20);
@@ -354,20 +521,26 @@ void Race::traverse(int travel_mm,int lateral_mm) {
     const auto crossing=old_lateral+static_cast<int>(numerator/(s.distance_mm-old_distance));
     if (std::abs(track.lateral_delta(crossing,feature.lateral_mm,feature.distance_mm))>
         feature.half_width_mm+vehicle_half_width) { continue; }
-    if (feature.kind==FeatureKind::boost) {
+    if (feature.kind==FeatureKind::repair) {
+      mark_destroyed(id);
+      ++s.repairs;
+      s.shield=std::min(100,s.shield+45);
+      s.hull=std::min(100,s.hull+25);
+      s.score+=feature.points;
+    } else if (feature.kind==FeatureKind::boost) {
       ++s.boosts;
       s.boost_ticks=240;
       s.score+=feature.points;
     } else {
       ++s.impacts;
       mark_destroyed(id);
-      s.combo=0;
-      s.combo_ticks=0;
-      s.score=std::max(0,s.score-100);
       s.speed_mm_per_tick=std::max(100,s.speed_mm_per_tick/3);
       s.boost_ticks=0;
+      damage(18,6);
+      if (s.phase==Phase::wrecked) { return; }
     }
   }
+  collide_vehicles(old_distance,old_lateral);
 }
 
 
@@ -402,6 +575,20 @@ std::uint64_t fingerprint(const State& s) {
   add(static_cast<std::uint64_t>(s.beam_lateral_mm));
   add(static_cast<std::uint64_t>(s.beam_hit));
   for (const auto word:s.destroyed_features) { add(word); }
+  for (const int value:{s.shield,s.hull,s.repairs,s.traffic_impacts,s.hostile_hits,s.damage_flash}) {
+    add(static_cast<std::uint64_t>(value));
+  }
+  add(s.parts);
+  for (const auto& part:s.debris) {
+    add(part.tick);
+    for (const int value:{part.route_id,part.distance_mm,part.lateral_mm}) { add(static_cast<std::uint64_t>(value)); }
+  }
+  for (const auto& actor:s.vehicles) {
+    add(static_cast<std::uint64_t>(actor.phase));
+    for (const int value:{actor.distance_mm,actor.previous_distance_mm,actor.lateral_mm,
+       actor.previous_lateral_mm,actor.age,actor.warning_ticks,actor.cooldown,
+       actor.contact_cooldown,actor.aim_lateral_mm}) { add(static_cast<std::uint64_t>(value)); }
+  }
   return hash;
 }
 State replay(const Track& track, std::span<const Input> inputs) {
