@@ -340,10 +340,10 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
                 state.boosts,state.impacts,static_cast<double>(state.tick)/simulation::tick_rate);
   SDL_RenderDebugText(renderer_,12.0F,40.0F,line.data());
   if (current_route.fork() && current_route.track.length_mm()-state.distance_mm<=180000) {
-    const auto left=course.route(current_route.left).name;
-    const auto right=course.route(current_route.right).name;
+    const auto left_name=course.route(current_route.left).name;
+    const auto right_name=course.route(current_route.right).name;
     std::snprintf(line.data(),line.size(),"LEFT %.*s   |   RIGHT %.*s",
-      static_cast<int>(left.size()),left.data(),static_cast<int>(right.size()),right.data());
+      static_cast<int>(left_name.size()),left_name.data(),static_cast<int>(right_name.size()),right_name.data());
     SDL_RenderDebugText(renderer_,12.0F,54.0F,line.data());
   } else if (current_route.track.enclosed(state.distance_mm)) {
     SDL_RenderDebugText(renderer_,12.0F,54.0F,"ENCLOSED / FULL SURFACE TRAVERSAL");
