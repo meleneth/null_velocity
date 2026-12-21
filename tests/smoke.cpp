@@ -9,7 +9,8 @@
 using namespace simulation;
 
 TEST_CASE("track frames remain continuous and orthonormal across joins") {
-  const auto track = make_course();
+  const auto course = make_course();
+  const auto& track = course.route(0).track;
   REQUIRE(track.length_mm() == 1590000);
   int distance = 0;
   for (const int length : {140000,220000,170000,280000,210000,200000,190000}) {
@@ -40,13 +41,13 @@ TEST_CASE("invalid route geometry and feature declarations are rejected") {
 }
 
 TEST_CASE("same semantic input recording produces identical race state") {
-  const auto track = make_course();
-  std::vector<Input> inputs(3000);
+  const auto course = make_course();
+  std::vector<Input> inputs(5000);
   for (std::size_t i=0;i<inputs.size();++i) {
     inputs[i] = {i%240 < 60 ? -steering_max : (i%240 < 120 ? steering_max : 0),i%400 < 20};
   }
-  const auto a = replay(track,inputs);
-  const auto b = replay(track,inputs);
+  const auto a = replay(course,inputs);
+  const auto b = replay(course,inputs);
   REQUIRE(a == b);
   REQUIRE(fingerprint(a) == fingerprint(b));
   REQUIRE(fingerprint(a) != fingerprint(State{}));
@@ -109,7 +110,8 @@ TEST_CASE("signed stick input has a symmetric dead zone and full endpoints") {
 }
 
 TEST_CASE("enclosed sections close exactly and expose continuous surface frames") {
-  const auto track = make_course();
+  const auto course = make_course();
+  const auto& track = course.route(0).track;
   REQUIRE_FALSE(track.enclosed(529999));
   REQUIRE(track.enclosed(530000));
   REQUIRE(track.enclosed(810000));
@@ -147,4 +149,70 @@ TEST_CASE("continuous steering wraps around the closed conduit") {
   REQUIRE(wrapped);
   REQUIRE(race.state().phase==Phase::finished);
   REQUIRE(std::abs(race.state().lateral_mm)<=7550);
+}
+
+TEST_CASE("fork child entrances exactly partition the parent exit") {
+  const auto course=make_course();
+  const auto& parent=course.route(0);
+  const auto& left=course.route(parent.left);
+  const auto& right=course.route(parent.right);
+  REQUIRE(parent.fork());
+  REQUIRE(left.parent==0);
+  REQUIRE(right.parent==0);
+  REQUIRE(left.start_mm==parent.track.length_mm());
+  REQUIRE(right.start_mm==parent.track.length_mm());
+  const auto exit=parent.track.sample(static_cast<double>(parent.track.length_mm()));
+  const auto left_entrance=left.track.sample(0.0);
+  const auto right_entrance=right.track.sample(0.0);
+  const auto left_delta=exit.surface(-8.0)-left_entrance.surface(-4.0);
+  const auto right_delta=exit.surface(8.0)-right_entrance.surface(4.0);
+  const auto seam=left_entrance.surface(4.0)-right_entrance.surface(-4.0);
+  REQUIRE(dot(left_delta,left_delta)<1e-20);
+  REQUIRE(dot(right_delta,right_delta)<1e-20);
+  REQUIRE(dot(seam,seam)<1e-20);
+}
+
+TEST_CASE("physical lane choice selects a distinct route and preserves cumulative progress") {
+  const auto course=make_course();
+  for(const int direction : {-1,1}) {
+    Race race(course);
+    State before{}, after{};
+    for(int i=0;i<10000 && race.state().phase!=Phase::finished;++i) {
+      const auto previous=race.state();
+      const int steering=previous.route_id==0 && previous.distance_mm>1470000 ?
+                         direction*steering_max : 0;
+      race.step({steering,false});
+      if(previous.route_id!=race.state().route_id) {
+        before=previous;
+        after=race.state();
+        REQUIRE(after.route_id==(direction<0 ? 1 : 2));
+        REQUIRE(after.total_distance_mm>before.total_distance_mm);
+        REQUIRE(after.total_distance_mm==course.route(after.route_id).start_mm+after.distance_mm);
+      }
+    }
+    REQUIRE(race.state().phase==Phase::finished);
+    REQUIRE(race.state().route_id==(direction<0 ? 1 : 2));
+    REQUIRE(race.state().total_distance_mm==(direction<0 ? 2010000 : 2240000));
+    const auto start=interpolate(course,before,after,0.0);
+    const auto end=interpolate(course,before,after,1.0);
+    REQUIRE(start.route_id==before.route_id);
+    REQUIRE(end.route_id==after.route_id);
+    REQUIRE(end.distance_mm==static_cast<double>(after.distance_mm));
+    REQUIRE(end.lateral_mm==static_cast<double>(after.lateral_mm));
+  }
+}
+
+TEST_CASE("invalid fork references and nonpartitioning child widths are rejected") {
+  const std::array root{SegmentSpec{100000,0,0}};
+  const std::array left{SegmentSpec{100000,-30,0}};
+  const std::array right{SegmentSpec{100000,30,0}};
+  const std::array bad{
+    RouteSpec{"root",16000,root,{},1,2},
+    RouteSpec{"left",10000,left,{}},
+    RouteSpec{"right",8000,right,{}}
+  };
+  REQUIRE_THROWS_AS(Course(bad),std::invalid_argument);
+  const std::array cycle{RouteSpec{"root",16000,root,{},0,1},
+                         RouteSpec{"right",8000,right,{}}};
+  REQUIRE_THROWS_AS(Course(cycle),std::invalid_argument);
 }

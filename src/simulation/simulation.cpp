@@ -60,13 +60,13 @@ Vec3 Frame::surface_up(double lateral) const {
 }
 
 Track::Track(int width_mm, std::span<const SegmentSpec> segments,
-             std::span<const Feature> features)
+             std::span<const Feature> features, TrackOrigin anchor)
     : width_mm_(width_mm), features_(features.begin(), features.end()) {
   if (width_mm < 4000 || width_mm > 40000 || width_mm%2 != 0 || segments.empty()) {
     throw std::invalid_argument("invalid track width or empty track");
   }
-  Vec3 origin{};
-  double heading = 0.0, bank = 0.0, pitch = 0.0;
+  Vec3 origin = anchor.center;
+  double heading = anchor.heading, bank = 0.0, pitch = 0.0;
   int sweep = 0;
   for (const auto& spec : segments) {
     const double turn = static_cast<double>(spec.turn_degrees) * radians;
@@ -156,9 +156,76 @@ Frame Track::sample(double distance_mm) const {
           sweep, static_cast<double>(width_mm_)/1000.0};
 }
 
-Track make_course() {
-  static_assert(generated::tracks::schema_version == 2);
-  return {generated::tracks::width_mm, generated::tracks::segments, generated::tracks::features};
+Course::Course(std::span<const RouteSpec> specs) {
+  if (specs.empty() || specs.size()>256) { throw std::invalid_argument("invalid course route count"); }
+  const int count = static_cast<int>(specs.size());
+  std::vector<int> parents(specs.size(),-1);
+  std::vector<int> offsets(specs.size(),0);
+  for (int i=0;i<count;++i) {
+    const auto& spec = specs[static_cast<std::size_t>(i)];
+    if (spec.name.empty()) { throw std::invalid_argument("empty route name"); }
+    for (int j=0;j<i;++j) {
+      if (specs[static_cast<std::size_t>(j)].name==spec.name) {
+        throw std::invalid_argument("duplicate route name");
+      }
+    }
+    if (spec.left==-1 && spec.right==-1) { continue; }
+    if (spec.left<=i || spec.right<=i || spec.left>=count || spec.right>=count ||
+        spec.left==spec.right || spec.segments.empty()) {
+      throw std::invalid_argument("invalid fork references: routes must be parent-before-child");
+    }
+    const auto& exit = spec.segments.back();
+    if (exit.bank_degrees!=0 || exit.pitch_degrees!=0 || exit.sweep_degrees!=0 ||
+        spec.width_mm<8000 || spec.width_mm%4!=0) {
+      throw std::invalid_argument("fork requires flat open exit and two equal-width children");
+    }
+    for (const int child : {spec.left,spec.right}) {
+      const auto index = static_cast<std::size_t>(child);
+      if (parents[index]!=-1 || specs[index].width_mm!=spec.width_mm/2) {
+        throw std::invalid_argument("route has multiple parents or incorrect fork width");
+      }
+      parents[index]=i;
+      offsets[index]=child==spec.left ? -spec.width_mm/4 : spec.width_mm/4;
+      const auto& child_segments=specs[index].segments;
+      if (child_segments.empty() ||
+          (child==spec.left ? child_segments.front().turn_degrees>=0 :
+                              child_segments.front().turn_degrees<=0)) {
+        throw std::invalid_argument("fork children must first turn away from the center seam");
+      }
+    }
+  }
+  routes_.reserve(specs.size());
+  for (int i=0;i<count;++i) {
+    const auto index=static_cast<std::size_t>(i);
+    const auto& spec=specs[index];
+    const int parent=parents[index];
+    TrackOrigin anchor{};
+    int start=0;
+    if (i!=0) {
+      if (parent<0) { throw std::invalid_argument("unreachable route"); }
+      const auto& previous=route(parent);
+      const auto exit=previous.track.sample(static_cast<double>(previous.track.length_mm()));
+      anchor={exit.surface(static_cast<double>(offsets[index])/1000.0),
+              std::atan2(exit.forward.x,exit.forward.z)};
+      start=previous.start_mm+previous.track.length_mm();
+    }
+    if (start>100000000) { throw std::invalid_argument("course path too long"); }
+    routes_.push_back({spec.name,Track(spec.width_mm,spec.segments,spec.features,anchor),
+                       parent,spec.left,spec.right,start,offsets[index]});
+    if (routes_.back().track.length_mm()>100000000-start) {
+      throw std::invalid_argument("course path too long");
+    }
+  }
+}
+const Route& Course::route(int id) const {
+  return routes_.at(static_cast<std::size_t>(id));
+}
+Course make_course() {
+  static_assert(generated::tracks::schema_version == 3);
+  return Course(generated::tracks::routes);
+}
+const Track& Race::active_track() const {
+  return course_ ? course_->route(state_.route_id).track : *track_;
 }
 
 void Race::step(Input input) {
@@ -175,39 +242,63 @@ void Race::step(Input input) {
   }
   if (s.boost_ticks > 0) { --s.boost_ticks; }
 
-  const int old_lateral = s.lateral_mm;
   const int desired = std::clamp(input.steering, -steering_max, steering_max) * 145 / steering_max;
   s.lateral_velocity += std::clamp(desired - s.lateral_velocity, -12, 12);
-  const int edge = track_.half_width_mm() - vehicle_half_width;
-  const int proposed = s.lateral_mm + s.lateral_velocity;
-  const int old_distance = s.distance_mm;
-  s.distance_mm = std::min(track_.length_mm(), old_distance + s.speed_mm_per_tick);
-  const bool closed = track_.enclosed(s.distance_mm);
-  s.lateral_mm = closed ? track_.wrap_lateral(proposed) : std::clamp(proposed, -edge, edge);
-  if (!closed && s.lateral_mm != proposed) {
-    s.lateral_velocity = 0;
-    s.speed_mm_per_tick = std::max(100, s.speed_mm_per_tick - 20);
-  }
-
-  const int lateral_change = track_.lateral_delta(old_lateral,s.lateral_mm,s.distance_mm);
-  for (const auto& feature : track_.features()) {
-    if (feature.distance_mm <= old_distance || feature.distance_mm > s.distance_mm) { continue; }
-    // Interpolate lateral position at the exact longitudinal crossing, using integers.
-    const auto numerator = static_cast<std::int64_t>(lateral_change) *
-                           (feature.distance_mm - old_distance);
-    const auto lateral = old_lateral + static_cast<int>(numerator / (s.distance_mm - old_distance));
-    if (std::abs(track_.lateral_delta(lateral,feature.lateral_mm,feature.distance_mm)) > feature.half_width_mm + vehicle_half_width) { continue; }
-    if (feature.kind == FeatureKind::boost) {
-      ++s.boosts;
-      s.boost_ticks = 240;
+  const int travel = s.speed_mm_per_tick;
+  const int lateral = s.lateral_velocity;
+  const int first = std::min(travel,active_track().length_mm()-s.distance_mm);
+  const int first_lateral = lateral*first/travel;
+  traverse(first,first_lateral);
+  if (s.distance_mm==active_track().length_mm()) {
+    const auto* route = course_ ? &course_->route(s.route_id) : nullptr;
+    if (route && route->fork()) {
+      const int next=s.lateral_mm<0 ? route->left : route->right;
+      const auto& child=course_->route(next);
+      s.route_id=next;
+      s.distance_mm=0;
+      const int edge=child.track.half_width_mm()-vehicle_half_width;
+      s.lateral_mm=std::clamp(s.lateral_mm-child.offset_mm,-edge,edge);
+      if (travel>first) { traverse(travel-first,lateral-first_lateral); }
     } else {
-      ++s.impacts;
-      s.speed_mm_per_tick = std::max(100, s.speed_mm_per_tick / 3);
-      s.boost_ticks = 0;
+      s.phase=Phase::finished;
     }
   }
-  if (s.distance_mm == track_.length_mm()) { s.phase = Phase::finished; }
 }
+
+void Race::traverse(int travel_mm,int lateral_mm) {
+  if (travel_mm<=0) { return; }
+  auto& s=state_;
+  const auto& track=active_track();
+  const int old_lateral=s.lateral_mm;
+  const int old_distance=s.distance_mm;
+  const int edge=track.half_width_mm()-vehicle_half_width;
+  const int proposed=old_lateral+lateral_mm;
+  s.distance_mm=std::min(track.length_mm(),old_distance+travel_mm);
+  s.total_distance_mm+=s.distance_mm-old_distance;
+  const bool closed=track.enclosed(s.distance_mm);
+  s.lateral_mm=closed ? track.wrap_lateral(proposed) : std::clamp(proposed,-edge,edge);
+  if (!closed && s.lateral_mm!=proposed) {
+    s.lateral_velocity=0;
+    s.speed_mm_per_tick=std::max(100,s.speed_mm_per_tick-20);
+  }
+  const int lateral_change=track.lateral_delta(old_lateral,s.lateral_mm,s.distance_mm);
+  for (const auto& feature : track.features()) {
+    if (feature.distance_mm<=old_distance || feature.distance_mm>s.distance_mm) { continue; }
+    const auto numerator=static_cast<std::int64_t>(lateral_change)*(feature.distance_mm-old_distance);
+    const auto crossing=old_lateral+static_cast<int>(numerator/(s.distance_mm-old_distance));
+    if (std::abs(track.lateral_delta(crossing,feature.lateral_mm,feature.distance_mm))>
+        feature.half_width_mm+vehicle_half_width) { continue; }
+    if (feature.kind==FeatureKind::boost) {
+      ++s.boosts;
+      s.boost_ticks=240;
+    } else {
+      ++s.impacts;
+      s.speed_mm_per_tick=std::max(100,s.speed_mm_per_tick/3);
+      s.boost_ticks=0;
+    }
+  }
+}
+
 
 std::uint64_t fingerprint(const State& s) {
   std::uint64_t hash = 14695981039346656037ULL;
@@ -219,6 +310,8 @@ std::uint64_t fingerprint(const State& s) {
   };
   add(s.tick);
   add(static_cast<std::uint64_t>(s.distance_mm));
+  add(static_cast<std::uint64_t>(s.route_id));
+  add(static_cast<std::uint64_t>(s.total_distance_mm));
   add(static_cast<std::uint64_t>(s.lateral_mm));
   add(static_cast<std::uint64_t>(s.lateral_velocity));
   add(static_cast<std::uint64_t>(s.speed_mm_per_tick));
@@ -233,4 +326,32 @@ State replay(const Track& track, std::span<const Input> inputs) {
   for (const auto input : inputs) { race.step(input); }
   return race.state();
 }
+State replay(const Course& course, std::span<const Input> inputs) {
+  Race race(course);
+  for (const auto input : inputs) { race.step(input); }
+  return race.state();
+}
+
+RenderPosition interpolate(const Course& course,const State& previous,const State& current,double alpha) {
+  alpha=std::clamp(alpha,0.0,1.0);
+  if (previous.route_id==current.route_id) {
+    const auto& track=course.route(current.route_id).track;
+    return {current.route_id,std::lerp(static_cast<double>(previous.distance_mm),
+                                      static_cast<double>(current.distance_mm),alpha),
+            static_cast<double>(previous.lateral_mm)+alpha*static_cast<double>(
+                track.lateral_delta(previous.lateral_mm,current.lateral_mm,current.distance_mm))};
+  }
+  const auto& old=course.route(previous.route_id);
+  const auto& next=course.route(current.route_id);
+  const double distance=std::lerp(static_cast<double>(previous.total_distance_mm),
+                                 static_cast<double>(current.total_distance_mm),alpha);
+  const double lateral=std::lerp(static_cast<double>(previous.lateral_mm),
+                                static_cast<double>(current.lateral_mm+next.offset_mm),alpha);
+  if (distance<static_cast<double>(next.start_mm)) {
+    return {previous.route_id,distance-static_cast<double>(old.start_mm),lateral};
+  }
+  return {current.route_id,distance-static_cast<double>(next.start_mm),
+          lateral-static_cast<double>(next.offset_mm)};
+}
+
 }

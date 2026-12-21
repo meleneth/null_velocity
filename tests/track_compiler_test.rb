@@ -14,13 +14,17 @@ Dir.mktmpdir("null-velocity-track-tests") do |dir|
   _, stderr, status = run_generator(generator, course, output)
   abort stderr unless status.success?
   bytes = File.binread(output)
-  abort "incorrect schema" unless bytes.include?("schema_version = 2")
+  abort "incorrect schema" unless bytes.include?("schema_version = 3")
   abort "incorrect segment catalog" unless bytes.include?("SegmentSpec, 8>")
+  abort "incorrect route catalog" unless bytes.include?("RouteSpec, 3>")
   abort "incorrect feature catalog" unless bytes.include?("Feature, 8>")
   _, stderr, status = run_generator(generator, course, output)
   abort stderr unless status.success? && bytes == File.binread(output)
 
   invalid = {
+    "missing fork target" => "track(:root, width: 16000) { straight length: 100000; fork left: :a, right: :b }",
+    "unreachable route" => "track(:root, width: 16000) { straight length: 100000 }; track(:other, width: 8000) { straight length: 100000 }",
+    "invalid child widths" => "track(:root, width: 16000) { straight length: 100000; fork left: :a, right: :b }; track(:a, width: 10000) { curve length: 100000, turn: -30, bank: 0 }; track(:b, width: 8000) { curve length: 100000, turn: 30, bank: 0 }",
     "empty track" => "track(:bad, width: 16000) {}",
     "invalid dimensions" => "track(:bad, width: 0) { straight length: 100000 }",
     "curve radius" => "track(:bad, width: 16000) { curve length: 10000, turn: 120, bank: 0 }",

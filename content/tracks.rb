@@ -17,4 +17,34 @@ track :glass_relay, width: 16_000 do
   boost at: 1_130_000, lateral: 3_000, half_width: 1_800
   barrier at: 1_340_000, lateral: 0, half_width: 2_000
   boost at: 1_470_000, lateral: 0, half_width: 2_500
+  fork left: :cinder_cut, right: :relay_express
+
+end
+
+
+# Short, technical route: tighter corners and staggered barriers.
+track :cinder_cut, width: 8_000 do
+  curve length: 100_000, turn: -48, bank: 32, pitch: -12, sweep: 90
+  curve length: 120_000, turn: 64, bank: -42, pitch: 16, sweep: 160
+  curve length: 100_000, turn: -35, bank: 28, pitch: 0, sweep: 80
+  straight length: 100_000, bank: 0, pitch: 0, sweep: 0
+
+  boost at: 65_000, lateral: -1_800, half_width: 900
+  barrier at: 125_000, lateral: 1_200, half_width: 1_000
+  barrier at: 245_000, lateral: -1_200, half_width: 1_000
+  boost at: 330_000, lateral: 0, half_width: 1_800
+end
+
+# Longer, fast route: gentler curves, frequent boost opportunities.
+track :relay_express, width: 8_000 do
+  curve length: 160_000, turn: 30, bank: -20, pitch: 10
+  straight length: 170_000, bank: 0, pitch: -7, sweep: 70
+  curve length: 170_000, turn: -45, bank: 24, pitch: 4, sweep: 90
+  straight length: 150_000, bank: 0, pitch: 0, sweep: 0
+
+  boost at: 85_000, lateral: 0, half_width: 2_500
+  boost at: 235_000, lateral: -1_500, half_width: 1_900
+  barrier at: 390_000, lateral: -1_600, half_width: 900
+  boost at: 480_000, lateral: 1_500, half_width: 1_900
+  boost at: 590_000, lateral: 0, half_width: 2_500
 end

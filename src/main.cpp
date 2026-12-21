@@ -11,12 +11,13 @@
 
 int main(int argc, char** argv) {
   try {
-    const auto track = simulation::make_course();
-    simulation::Race race(track);
+    const auto course = simulation::make_course();
+    simulation::Race race(course);
     if (argc == 2 && std::string_view(argv[1]) == "--headless") {
       while (race.state().phase != simulation::Phase::finished) { race.step({}); }
       std::cout << "ticks=" << race.state().tick << " hash="
-                << simulation::fingerprint(race.state()) << '\n';
+                << simulation::fingerprint(race.state()) << " route="
+                << course.route(race.state().route_id).name << '\n';
       return 0;
     }
 
@@ -45,10 +46,7 @@ int main(int argc, char** argv) {
       }
       const double alpha = accumulator/step_seconds;
       const auto& current = race.state();
-      display.draw(track,current,
-        std::lerp(static_cast<double>(previous.distance_mm),static_cast<double>(current.distance_mm),alpha),
-        static_cast<double>(previous.lateral_mm)+alpha*static_cast<double>(
-          track.lateral_delta(previous.lateral_mm,current.lateral_mm,current.distance_mm)));
+      display.draw(course,current,simulation::interpolate(course,previous,current,alpha));
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   } catch (const std::exception& error) {

@@ -193,21 +193,29 @@ Controls Display::poll() {
   return controls;
 }
 
-void Display::draw(const simulation::Track& track, const simulation::State& state,
-                   double distance_mm, double lateral_mm) {
+void Display::draw(const simulation::Course& course,const simulation::State& state,
+                   simulation::RenderPosition position) {
+  const auto& active=course.route(position.route_id);
+  const auto& track=active.track;
+  const double distance_mm=position.distance_mm;
+  const double lateral_mm=position.lateral_mm;
   int width{}, height{};
   if (!SDL_GetRenderOutputSize(renderer_,&width,&height) || width <= 0 || height <= 0) { return; }
   const auto frame = track.sample(distance_mm);
   const double lateral = lateral_mm/1000.0;
   const double closure = std::clamp(frame.sweep_radians/3.141592653589793,0.0,1.0);
-  const double camera_lateral = lateral*std::lerp(0.60,1.0,closure);
+  const double camera_lateral = lateral;
   const double camera_height = std::lerp(4.1,std::min(1.7,frame.width_m/10.0),closure);
   const double camera_back = std::lerp(9.0,5.5,closure);
   const Vec3 eye = frame.surface(camera_lateral,camera_height)-frame.forward*camera_back;
   const auto ahead = track.sample(distance_mm+std::lerp(18000.0,10000.0,closure));
   const Vec3 lookahead = ahead.surface(lateral*std::lerp(0.35,1.0,closure),0.5);
   const Vec3 local_aim = frame.surface(lateral,0.5)+frame.forward*10.0;
-  const Vec3 aim = lookahead*(1.0-closure)+local_aim*closure;
+  const double junction = active.fork() ?
+      std::clamp(1.0-(static_cast<double>(track.length_mm())-distance_mm)/25000.0,0.0,1.0) :
+      (active.parent>=0 ? std::clamp(1.0-distance_mm/25000.0,0.0,1.0) : 0.0);
+  const double local_weight=std::max(closure,junction);
+  const Vec3 aim = lookahead*(1.0-local_weight)+local_aim*local_weight;
   const Vec3 forward = normal(aim-eye);
   const Vec3 right = normal(cross(frame.surface_up(camera_lateral),forward));
   const Vec3 up = cross(forward,right);
@@ -226,47 +234,79 @@ void Display::draw(const simulation::Track& track, const simulation::State& stat
   }
 
   MeshBatch batch;
-  const double half = static_cast<double>(track.half_width_mm())/1000.0;
-  constexpr int spacing = 4000;
-  const int first = std::max(0,(static_cast<int>(distance_mm)-12000)/spacing*spacing);
-  const int last = std::min(track.length_mm(),(static_cast<int>(distance_mm)+420000)/spacing*spacing);
-  const int count = (last-first+spacing-1)/spacing;
-  for (int index=count-1;index>=0;--index) {
-    const int start = first+index*spacing;
-    const int end = std::min(start+spacing,last);
-    const auto a = track.sample(static_cast<double>(start));
-    const auto b = track.sample(static_cast<double>(end));
+  constexpr int spacing=4000;
+  struct Patch { const simulation::Route* route; int start,end; double depth; };
+  std::vector<Patch> patches;
+  const int total=active.start_mm+static_cast<int>(distance_mm);
+  for(const auto& route:course.routes()) {
+    const int near=total-route.start_mm-12000;
+    const int far=total-route.start_mm+420000;
+    if (far<=0 || near>=route.track.length_mm()) { continue; }
+    const int first=std::max(0,near/spacing*spacing);
+    const int last=std::min(route.track.length_mm(),((far+spacing-1)/spacing)*spacing);
+    for(int start=first;start<last;start+=spacing) {
+      const int end=std::min(start+spacing,last);
+      const auto middle=route.track.sample(static_cast<double>(start+end)*0.5);
+      patches.push_back({&route,start,end,dot(middle.center-camera.eye,camera.forward)});
+    }
+  }
+  // Stable far-to-near ordering across the diverging roads as well as within each road.
+  std::stable_sort(patches.begin(),patches.end(),[](const Patch& a,const Patch& b) {
+    return a.depth>b.depth;
+  });
+  for(const auto& patch:patches) {
+    const auto& road=patch.route->track;
+    const int start=patch.start,end=patch.end;
+    const double half=static_cast<double>(road.half_width_mm())/1000.0;
+    const auto a=road.sample(static_cast<double>(start));
+    const auto b=road.sample(static_cast<double>(end));
+    const Color edge_color=patch.route->offset_mm<0 ? orange : cyan;
     strip(batch,camera,(start/spacing)%2==0 ? road_dark : road_light,a,b,-half,half);
-    if (a.sweep_radians<3.0 && b.sweep_radians<3.0) {
+    if (a.sweep_radians<3.0 && b.sweep_radians<3.0 &&
+        (patch.route->parent<0 || start>=12000)) {
       strip(batch,camera,side,a,b,-half-0.40,-half);
       strip(batch,camera,side,a,b,half,half+0.40);
     }
-    strip(batch,camera,cyan,a,b,-half,-half+0.12,0.055);
-    strip(batch,camera,cyan,a,b,half-0.12,half,0.055);
+    strip(batch,camera,edge_color,a,b,-half,-half+0.12,0.055);
+    strip(batch,camera,edge_color,a,b,half-0.12,half,0.055);
     if ((start/spacing)%3==0) {
       strip(batch,camera,side,a,b,-half/3.0-0.035,-half/3.0+0.035,0.025);
       strip(batch,camera,side,a,b,half/3.0-0.035,half/3.0+0.035,0.025);
     }
     if (a.sweep_radians>=0.6 && start%24000==0) {
-      const auto rib = track.sample(static_cast<double>(std::min(start+350,end)));
+      const auto rib = road.sample(static_cast<double>(std::min(start+350,end)));
       strip(batch,camera,side,a,rib,-half,half,0.05);
     }
     // Industrial portals at 48 m intervals, drawn from the same banked frame.
-    if (start%48000==0 && a.sweep_radians<0.6) {
+    if (start%48000==0 && a.sweep_radians<0.6 && (patch.route->parent<0 || start>0)) {
       for (const double x : {-half,half}) {
         polygon(batch,camera,side,{a.surface(x-0.28),a.surface(x+0.28),
                                        a.surface(x+0.28,6.0),a.surface(x-0.28,6.0)});
       }
-      polygon(batch,camera,cyan,{a.surface(-half,5.7),a.surface(half,5.7),
+      polygon(batch,camera,edge_color,{a.surface(-half,5.7),a.surface(half,5.7),
                                      a.surface(half,6.0),a.surface(-half,6.0)});
     }
-    for (const auto& item : track.features()) {
+    for (const auto& item : road.features()) {
       if (item.distance_mm >= start && item.distance_mm < end) {
-        feature(batch,camera,track,item);
+        feature(batch,camera,road,item);
       }
     }
-    if (end==track.length_mm()) {
-      strip(batch,camera,boost_color,track.sample(static_cast<double>(end-1000)),b,-half,half,0.03);
+    if (patch.route->fork() && road.length_mm()-start<=120000) {
+      // Color-coded route guidance, with both lanes meeting their branch surface exactly.
+      strip(batch,camera,orange,a,b,-half+0.5,-half+0.72,0.075);
+      strip(batch,camera,cyan,a,b,half-0.72,half-0.5,0.075);
+      if ((start/spacing)%2==0) {
+        strip(batch,camera,side,a,b,-0.09,0.09,0.04);
+      }
+    }
+    if (end==road.length_mm()) {
+      const auto marker=road.sample(static_cast<double>(end-1000));
+      if (patch.route->fork()) {
+        strip(batch,camera,orange,marker,b,-half,0.0,0.06);
+        strip(batch,camera,cyan,marker,b,0.0,half,0.06);
+      } else {
+        strip(batch,camera,boost_color,marker,b,-half,half,0.03);
+      }
     }
   }
 
@@ -286,16 +326,26 @@ void Display::draw(const simulation::Track& track, const simulation::State& stat
   batch.draw(renderer_);
   SDL_SetRenderDrawColor(renderer_,225,243,250,255);
   SDL_SetRenderScale(renderer_,2.0F,2.0F);
-  SDL_RenderDebugText(renderer_,12.0F,12.0F,"VELOCITY NULL / GLASS RELAY");
   std::array<char,128> line{};
+  const auto& current_route=course.route(state.route_id);
+  std::snprintf(line.data(),line.size(),"VELOCITY NULL / %.*s",
+    static_cast<int>(current_route.name.size()),current_route.name.data());
+  SDL_RenderDebugText(renderer_,12.0F,12.0F,line.data());
   const double kmh = static_cast<double>(state.speed_mm_per_tick)*0.432;
-  std::snprintf(line.data(),line.size(),"%03.0f KM/H  |  %04d M / %d M",kmh,
-                state.distance_mm/1000,track.length_mm()/1000);
+  std::snprintf(line.data(),line.size(),"%03.0f KM/H  |  %04d M TOTAL  |  %03d M TO %s",kmh,
+                state.total_distance_mm/1000,(current_route.track.length_mm()-state.distance_mm)/1000,
+                current_route.fork() ? "FORK" : "FINISH");
   SDL_RenderDebugText(renderer_,12.0F,26.0F,line.data());
   std::snprintf(line.data(),line.size(),"BOOST %d  |  IMPACTS %d  |  %05.1f S",
                 state.boosts,state.impacts,static_cast<double>(state.tick)/simulation::tick_rate);
   SDL_RenderDebugText(renderer_,12.0F,40.0F,line.data());
-  if (track.enclosed(state.distance_mm)) {
+  if (current_route.fork() && current_route.track.length_mm()-state.distance_mm<=180000) {
+    const auto left=course.route(current_route.left).name;
+    const auto right=course.route(current_route.right).name;
+    std::snprintf(line.data(),line.size(),"LEFT %.*s   |   RIGHT %.*s",
+      static_cast<int>(left.size()),left.data(),static_cast<int>(right.size()),right.data());
+    SDL_RenderDebugText(renderer_,12.0F,54.0F,line.data());
+  } else if (current_route.track.enclosed(state.distance_mm)) {
     SDL_RenderDebugText(renderer_,12.0F,54.0F,"ENCLOSED / FULL SURFACE TRAVERSAL");
   }
   if (state.boost_ticks>0) {

@@ -32,8 +32,8 @@ public:
   Display& operator=(const Display&) = delete;
 
   Controls poll();
-  void draw(const simulation::Track& track, const simulation::State& state,
-            double distance_mm, double lateral_mm);
+  void draw(const simulation::Course& course, const simulation::State& state,
+            simulation::RenderPosition position);
 private:
   void connect_gamepad();
   SDL_Gamepad* gamepad_{};
