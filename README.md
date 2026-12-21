@@ -4,7 +4,7 @@ An original high-speed 3D arcade tunnel racer: aggressive forward momentum, bank
 
 Repository and executable: `null_velocity`.
 
-**Status:** design and bootstrap only. No playable implementation yet.
+**Status:** first native vertical slice — Glass Relay, an original 1.59 km banked causeway with a chase camera, automatic acceleration, steering, braking, boosts and barriers.
 
 ## Bootstrap
 
@@ -20,7 +20,15 @@ If `feral` is already an executable on PATH, omit `FERAL_HOME`. For source check
 
 The script creates the C++ foundation in an isolated temporary Git repository, installs the selected Feral capabilities, then merges the generated history into the clean project checkout. The existing README and script survive. No push or remote CI execution is requested. Repeat after a successful bootstrap is a no-op.
 
-The generated project uses CMake and C++20 and does not require Feral at build time. Debian Trixie Docker tooling and GitLab CI are generated; there are no GitHub Actions. The first scaffold is not a playable game.
+The generated project uses CMake and C++20 and does not require Feral at build time. Debian Trixie Docker tooling and GitLab CI are generated; there are no GitHub Actions. The bootstrap scaffold is now extended with native gameplay.
+
+## Running the prototype
+
+After building, run `feral run` (or launch the `null_velocity` executable directly). Use A/D or the left/right arrows to steer, Space/S/down to brake, R to restart, and Escape to quit. Forward acceleration is automatic. The executable also accepts `--headless` to complete an unsteered run and print its deterministic tick count and state fingerprint.
+
+Edit `content/tracks.rb` to author the course in millimeters and degrees. The Ruby compiler emits a versioned constexpr header during the build; invalid dimensions, feature ordering, out-of-bounds features and curves tighter than the road width are rejected. The runtime samples a piecewise circular centerline with continuous heading and bank at joins. Both the chase camera and road mesh use those same frames. Gameplay uses integer millimeters per 120 Hz tick and the renderer interpolates snapshots independently. The first renderer uses SDL geometry with explicit perspective projection and near-plane clipping, not a GPU depth-buffered 3D pipeline.
+
+Current scope: one linear route, no authored branches yet, no combat or AI, no persistent replay file, and a single authoritative vehicle state. EnTT/SML/eventpp remain available for the next milestone when multi-entity encounters and lifecycle transitions warrant them. The semantic-input replay API is headless and independent of SDL.
 
 ## Engineering direction
 
@@ -51,10 +59,10 @@ A bespoke design tool is planned for assembling courses, inspecting joins, previ
 
 ## First milestone
 
-1. Generate and validate a minimal straight/curved track manifest.
-2. Traverse an original track at fixed simulation ticks, with lateral steering and a chase camera.
-3. Generate a visible course mesh from the same geometry used by simulation; demonstrate banking and a continuous surface.
-4. Add one branching decision, boost zone and obstacle with deterministic replay tests.
+1. **Implemented:** generate and validate a minimal straight/curved track manifest.
+2. **Implemented:** traverse an original track at fixed simulation ticks, with lateral steering and a chase camera.
+3. **Implemented:** generate course geometry from the same frames used by simulation; demonstrate banking and a continuous surface.
+4. **Partial:** boost zones, barriers and deterministic replay tests; branching decisions remain next.
 5. Tune the feeling of speed and handling before expanding combat, vehicle variety, progression, or a track editor.
 
 ## Development policy
