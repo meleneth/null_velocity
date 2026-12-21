@@ -4,7 +4,7 @@ An original high-speed 3D arcade tunnel racer: aggressive forward momentum, bank
 
 Repository and executable: `null_velocity`.
 
-**Status:** first native vertical slice — Glass Relay, an original 1.59 km banked causeway with a chase camera, automatic acceleration, steering, braking, boosts and barriers.
+**Status:** native vertical slice — Glass Relay, an original 1.59 km banked causeway that curls into a fully enclosed conduit, with automatic acceleration, analog gamepad steering, braking, boosts and barriers.
 
 ## Bootstrap
 
@@ -24,11 +24,11 @@ The generated project uses CMake and C++20 and does not require Feral at build t
 
 ## Running the prototype
 
-After building, run `feral run` (or launch the `null_velocity` executable directly). Use A/D or the left/right arrows to steer, Space/S/down to brake, R to restart, and Escape to quit. Forward acceleration is automatic. The executable also accepts `--headless` to complete an unsteered run and print its deterministic tick count and state fingerprint.
+After building, run `feral run` (or launch the `null_velocity` executable directly). Use A/D or the left/right arrows to steer, Space/S/down to brake, R to restart, and Escape to quit. SDL3 gamepads support hot-plugging: left stick or D-pad to steer, left trigger or east face button (B/Circle) to brake, Start to restart, and Back/Select to quit. Stick input uses a dead zone and signed integer commands from -1000 to +1000; keyboard uses full-scale commands. The first connected controller is active. Forward acceleration is automatic. The executable also accepts `--headless` to complete an unsteered run and print its deterministic tick count and state fingerprint.
 
-Edit `content/tracks.rb` to author the course in millimeters and degrees. The Ruby compiler emits a versioned constexpr header during the build; invalid dimensions, feature ordering, out-of-bounds features and curves tighter than the road width are rejected. The runtime samples a piecewise circular centerline with continuous heading and bank at joins. Both the chase camera and road mesh use those same frames. Gameplay uses integer millimeters per 120 Hz tick and the renderer interpolates snapshots independently. The first renderer uses SDL geometry with explicit perspective projection and near-plane clipping, not a GPU depth-buffered 3D pipeline.
+Edit `content/tracks.rb` to author the course in millimeters and degrees. The Ruby compiler emits a versioned constexpr header during the build; invalid dimensions, feature ordering, out-of-bounds features and curves tighter than the road width are rejected. The runtime integrates unit-speed yaw and pitch to construct a spatial centerline with continuous heading, grade, bank and cross-section at joins. The segment DSL accepts endpoint `pitch:` (degrees of grade) and `sweep:` (degrees of cross-section arc, from 0 flat to 360 enclosed). `turn:` remains relative yaw in degrees. The previous segment endpoint supplies the next segment's initial pitch, bank and sweep; omitted pitch and sweep default to zero. Surface coordinates are distance along the cross-section in millimeters. The closed section of Glass Relay spans 530–1020 meters; lateral motion wraps across its seam instead of hitting an invisible edge. The road, obstacles and banked chase camera all sample the canonical surface. Gameplay uses integer millimeters per 120 Hz tick and the renderer interpolates snapshots independently. The renderer uses tessellated SDL geometry with explicit perspective projection, near-plane clipping and a single ordered geometry batch, not a GPU depth-buffered 3D pipeline. The camera rolls with the vehicle's surface normal in the conduit.
 
-Current scope: one linear route, no authored branches yet, no combat or AI, no persistent replay file, and a single authoritative vehicle state. EnTT/SML/eventpp remain available for the next milestone when multi-entity encounters and lifecycle transitions warrant them. The semantic-input replay API is headless and independent of SDL.
+Current scope: one linear route, no authored branches yet, no combat or AI, no persistent replay file, and a single authoritative vehicle state. The current geometry supports continuous grade and cross-section transitions, but not arbitrary spatial intersections or branching. EnTT/SML/eventpp remain available for the next milestone when multi-entity encounters and lifecycle transitions warrant them. The semantic-input replay API is headless and independent of SDL.
 
 ## Engineering direction
 
@@ -61,7 +61,7 @@ A bespoke design tool is planned for assembling courses, inspecting joins, previ
 
 1. **Implemented:** generate and validate a minimal straight/curved track manifest.
 2. **Implemented:** traverse an original track at fixed simulation ticks, with lateral steering and a chase camera.
-3. **Implemented:** generate course geometry from the same frames used by simulation; demonstrate banking and a continuous surface.
+3. **Implemented:** generate course geometry from the same frames used by simulation; demonstrate banking, hills, half-pipes and enclosed traversal.
 4. **Partial:** boost zones, barriers and deterministic replay tests; branching decisions remain next.
 5. Tune the feeling of speed and handling before expanding combat, vehicle variety, progression, or a track editor.
 

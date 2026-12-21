@@ -3,8 +3,22 @@
 
 struct SDL_Window;
 struct SDL_Renderer;
+struct SDL_Gamepad;
 
 namespace presentation {
+// SDL signed axis -> deterministic semantic input. No SDL dependency in this helper.
+constexpr int steering_axis(int raw) {
+  constexpr int dead = 8000;
+  const int bounded = raw < -32768 ? -32768 : (raw > 32767 ? 32767 : raw);
+  if (bounded > dead) {
+    return (bounded-dead)*simulation::steering_max/(32767-dead);
+  }
+  if (bounded < -dead) {
+    return (bounded+dead)*simulation::steering_max/(32768-dead);
+  }
+  return 0;
+}
+
 struct Controls {
   simulation::Input race;
   bool quit{}, restart{};
@@ -21,6 +35,9 @@ public:
   void draw(const simulation::Track& track, const simulation::State& state,
             double distance_mm, double lateral_mm);
 private:
+  void connect_gamepad();
+  SDL_Gamepad* gamepad_{};
+  bool restart_held_{};
   SDL_Window* window_{};
   SDL_Renderer* renderer_{};
 };

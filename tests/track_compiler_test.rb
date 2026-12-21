@@ -14,7 +14,7 @@ Dir.mktmpdir("null-velocity-track-tests") do |dir|
   _, stderr, status = run_generator(generator, course, output)
   abort stderr unless status.success?
   bytes = File.binread(output)
-  abort "incorrect schema" unless bytes.include?("schema_version = 1")
+  abort "incorrect schema" unless bytes.include?("schema_version = 2")
   abort "incorrect segment catalog" unless bytes.include?("SegmentSpec, 8>")
   abort "incorrect feature catalog" unless bytes.include?("Feature, 8>")
   _, stderr, status = run_generator(generator, course, output)
@@ -24,6 +24,9 @@ Dir.mktmpdir("null-velocity-track-tests") do |dir|
     "empty track" => "track(:bad, width: 16000) {}",
     "invalid dimensions" => "track(:bad, width: 0) { straight length: 100000 }",
     "curve radius" => "track(:bad, width: 16000) { curve length: 10000, turn: 120, bank: 0 }",
+    "pitch" => "track(:bad, width: 16000) { straight length: 100000, pitch: 50 }",
+    "sweep" => "track(:bad, width: 16000) { straight length: 100000, sweep: 361 }",
+    "odd width" => "track(:bad, width: 16001) { straight length: 100000 }",
     "bank" => "track(:bad, width: 16000) { straight length: 100000, bank: 80 }",
     "feature width" => "track(:bad, width: 16000) { straight length: 100000; boost at: 20000, lateral: 7900, half_width: 500 }",
     "feature order" => "track(:bad, width: 16000) { straight length: 100000; boost at: 30000, lateral: 0, half_width: 500; barrier at: 20000, lateral: 0, half_width: 500 }",

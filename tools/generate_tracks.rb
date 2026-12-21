@@ -13,6 +13,7 @@ class Catalog
     raise ArgumentError, "exactly one course supported" if @width
     raise ArgumentError, "invalid track identifier" unless /\A[a-z][a-z0-9_]*\z/.match?(name.to_s)
     @width = integer(width, 4_000..40_000, "width")
+    raise ArgumentError, "width must be even in millimeters" unless width.even?
     instance_eval(&block)
     raise ArgumentError, "track needs segments" if segments.empty?
     total = segments.sum(&:first)
@@ -25,16 +26,19 @@ class Catalog
     end
   end
 
-  def straight(length:, bank: 0)
-    curve(length: length, turn: 0, bank: bank)
+  def straight(length:, bank: 0, pitch: 0, sweep: 0)
+    curve(length: length, turn: 0, bank: bank, pitch: pitch, sweep: sweep)
   end
 
-  def curve(length:, turn:, bank:)
+  def curve(length:, turn:, bank:, pitch: 0, sweep: 0)
     length = integer(length, 10_000..500_000, "length")
     turn = integer(turn, -120..120, "turn")
     bank = integer(bank, -65..65, "bank")
-    raise ArgumentError, "curve radius intersects road edge" unless turn.abs * Math::PI / 180 * width < 2 * length
-    segments << [length, turn, bank]
+    pitch = integer(pitch, -45..45, "pitch")
+    sweep = integer(sweep, 0..360, "sweep")
+    previous_pitch = segments.empty? ? 0 : segments.last.fetch(3)
+    raise ArgumentError, "curve radius intersects road edge" unless Math.hypot(turn, pitch - previous_pitch) * Math::PI / 180 * width < 2 * length
+    segments << [length, turn, bank, pitch, sweep]
   end
 
   def boost(at:, lateral:, half_width:)
@@ -66,7 +70,7 @@ catalog.instance_eval(File.read(input), input, 1)
 abort "#{input}: missing track declaration" unless catalog.width
 
 lines = ["#pragma once", "#include <array>", "namespace generated::tracks {",
-         "inline constexpr int schema_version = 1;",
+         "inline constexpr int schema_version = 2;",
          "inline constexpr int width_mm = #{catalog.width};",
          "inline constexpr std::array<simulation::SegmentSpec, #{catalog.segments.size}> segments{{"]
 catalog.segments.each { |row| lines << "  {#{row.join(', ')} }," }

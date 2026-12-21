@@ -47,7 +47,8 @@ int main(int argc, char** argv) {
       const auto& current = race.state();
       display.draw(track,current,
         std::lerp(static_cast<double>(previous.distance_mm),static_cast<double>(current.distance_mm),alpha),
-        std::lerp(static_cast<double>(previous.lateral_mm),static_cast<double>(current.lateral_mm),alpha));
+        static_cast<double>(previous.lateral_mm)+alpha*static_cast<double>(
+          track.lateral_delta(previous.lateral_mm,current.lateral_mm,current.distance_mm)));
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   } catch (const std::exception& error) {

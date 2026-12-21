@@ -17,11 +17,15 @@ double dot(Vec3 a, Vec3 b);
 
 struct Frame {
   Vec3 center, forward, right, up;
+  double sweep_radians{}, width_m{};
   Vec3 surface(double lateral, double height = 0.0) const;
+  Vec3 surface_right(double lateral) const;
+  Vec3 surface_up(double lateral) const;
 };
 
 struct SegmentSpec {
   int length_mm, turn_degrees, bank_degrees;
+  int pitch_degrees{}, sweep_degrees{}; // endpoint grade and cross-section arc
 };
 enum class FeatureKind { boost, barrier };
 struct Feature {
@@ -35,6 +39,9 @@ public:
   Track(int width_mm, std::span<const SegmentSpec> segments,
         std::span<const Feature> features);
   [[nodiscard]] Frame sample(double distance_mm) const;
+  [[nodiscard]] bool enclosed(int distance_mm) const;
+  [[nodiscard]] int wrap_lateral(int lateral_mm) const;
+  [[nodiscard]] int lateral_delta(int from_mm, int to_mm, int distance_mm) const;
   [[nodiscard]] int length_mm() const { return length_mm_; }
   [[nodiscard]] int half_width_mm() const { return width_mm_ / 2; }
   [[nodiscard]] std::span<const Feature> features() const { return features_; }
@@ -44,8 +51,10 @@ private:
     SegmentSpec spec;
     int start_mm;
     Vec3 origin;
-    double heading, initial_bank;
+    double heading, initial_bank, initial_pitch;
+    int initial_sweep;
   };
+  [[nodiscard]] const Segment& locate(double distance_mm) const;
   int width_mm_, length_mm_{};
   std::vector<Segment> segments_;
   std::vector<Feature> features_;
@@ -53,8 +62,9 @@ private:
 
 Track make_course();
 
+constexpr int steering_max = 1000;
 struct Input {
-  int steering{}; // -1, 0, +1
+  int steering{}; // signed analog command in [-steering_max, steering_max]
   bool brake{};
 };
 enum class Phase { racing, finished };
