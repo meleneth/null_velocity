@@ -34,4 +34,6 @@ Feral actions require a clean Git working tree. Generators commit each logical c
 - Recipe `fmt` (`12.1.0`) links `fmt::fmt` to `null_velocity`.
 <!-- feral:entry:7573653a73646c333a70726573656e746174696f6e -->
 - Recipe `sdl3` (`release-3.4.0`) links `SDL3::SDL3` to `presentation`.
+<!-- feral:entry:7573653a73646c5f7474663a70726573656e746174696f6e -->
+- Recipe `sdl_ttf` (`release-3.2.2`) links `SDL3_ttf::SDL3_ttf` to `presentation`.
 <!-- feral:capabilities:end -->
