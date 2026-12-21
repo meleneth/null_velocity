@@ -1,0 +1,1 @@
+namespace simulation { void placeholder() {} }

@@ -18,4 +18,6 @@ Feral actions require a clean Git working tree. Generators commit each logical c
 ## Installed capabilities
 
 <!-- feral:capabilities:start -->
+<!-- feral:entry:6c6962726172793a73696d756c6174696f6e -->
+- Static library `simulation`; implementation in `src/simulation/`. Link with `feral link TARGET simulation`.
 <!-- feral:capabilities:end -->
