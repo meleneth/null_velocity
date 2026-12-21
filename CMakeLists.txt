@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(null_velocity LANGUAGES CXX)
+include(cmake/FeralTracy.cmake)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -73,3 +74,4 @@ target_include_directories(simulation PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gener
 manyfold_add_library(TARGET scenery_assets SOURCE_DIR assets/scenery)
 get_target_property(scenery_bundle scenery_assets MANYFOLD_BUNDLE)
 manyfold_embed(TARGET presentation INPUT "${scenery_bundle}" NAME scenery_bytes PRODUCER scenery_assets_cook)
+feral_tracy(simulation)
