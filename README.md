@@ -40,4 +40,6 @@ Feral actions require a clean Git working tree. Generators commit each logical c
 - Catch2 v3.5.2; run `feral test` or CTest. Tests live in `tests/`.
 <!-- feral:entry:6c696e6b3a6e756c6c5f76656c6f636974793a73696d756c6174696f6e -->
 - `null_velocity` privately links `simulation`.
+<!-- feral:entry:6c696e6b3a6e756c6c5f76656c6f636974793a70726573656e746174696f6e -->
+- `null_velocity` privately links `presentation`.
 <!-- feral:capabilities:end -->
