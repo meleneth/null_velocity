@@ -44,4 +44,6 @@ Feral actions require a clean Git working tree. Generators commit each logical c
 - `null_velocity` privately links `presentation`.
 <!-- feral:entry:636f646567656e3a747261636b733a73696d756c6174696f6e -->
 - Edit `content/tracks.rb`; `tools/generate_tracks.rb` generates a build-directory header for `simulation`.
+<!-- feral:entry:7573653a6d616e79666f6c64 -->
+- Recipe `manyfold` (`c1ead808f74c7180ff69e959b85bfe284a98d231`) provides build-time functions.
 <!-- feral:capabilities:end -->
