@@ -22,4 +22,6 @@ Feral actions require a clean Git working tree. Generators commit each logical c
 - Static library `simulation`; implementation in `src/simulation/`. Link with `feral link TARGET simulation`.
 <!-- feral:entry:6c6962726172793a70726573656e746174696f6e -->
 - Static library `presentation`; implementation in `src/presentation/`. Link with `feral link TARGET presentation`.
+<!-- feral:entry:7573653a656e74743a73696d756c6174696f6e -->
+- Recipe `entt` (`v3.15.0`) links `EnTT::EnTT` to `simulation`.
 <!-- feral:capabilities:end -->
