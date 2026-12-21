@@ -28,12 +28,16 @@ class RouteBuilder
     segments << [length, turn, bank, pitch, sweep]
   end
 
-  def boost(at:, lateral:, half_width:)
-    feature(:boost, at, lateral, half_width)
+  def boost(at:, lateral:, half_width:, points: 75)
+    feature(:boost, at, lateral, half_width, points)
   end
 
-  def barrier(at:, lateral:, half_width:)
-    feature(:barrier, at, lateral, half_width)
+  def barrier(at:, lateral:, half_width:, points: 100)
+    feature(:barrier, at, lateral, half_width, points)
+  end
+
+  def target(at:, lateral:, half_width:, points: 250)
+    feature(:target, at, lateral, half_width, points)
   end
 
   def fork(left:, right:)
@@ -50,7 +54,7 @@ class RouteBuilder
     raise ArgumentError, "#{name}: track needs segments" if segments.empty?
     raise ArgumentError, "#{name}: track exceeds 100 km" if length > 100_000_000
     previous = 0
-    features.each do |kind, at, lateral, half_width|
+    features.each do |kind, at, lateral, half_width, _points|
       raise ArgumentError, "#{kind}: features must be strictly ordered and inside track" unless at > previous && at < length
       raise ArgumentError, "#{kind}: feature extends beyond course" unless lateral.abs + half_width <= width / 2
       previous = at
@@ -64,10 +68,10 @@ class RouteBuilder
 
   private
 
-  def feature(kind, at, lateral, half_width)
+  def feature(kind, at, lateral, half_width, points)
     features << [kind, integer(at, 1..100_000_000, "at"),
                  integer(lateral, -20_000..20_000, "lateral"),
-                 integer(half_width, 1..20_000, "half_width")]
+                 integer(half_width, 1..20_000, "half_width"), integer(points, 0..10_000, "points")]
   end
 
   def integer(value, range, label)
@@ -96,6 +100,7 @@ class Catalog
   def validate!
     raise ArgumentError, "missing track declaration" if routes.empty?
     raise ArgumentError, "too many routes" if routes.size > 256
+    raise ArgumentError, "too many course features" if routes.sum { |route| route.features.size } > 1024
     parents = {}
     starts = { routes.first.name => 0 }
     routes.each_with_index do |route, index|
@@ -124,7 +129,7 @@ catalog.instance_eval(File.read(input), input, 1)
 catalog.validate!
 
 lines = ["#pragma once", "#include <array>", "namespace generated::tracks {",
-         "inline constexpr int schema_version = 3;"]
+         "inline constexpr int schema_version = 4;"]
 catalog.routes.each_with_index do |route, index|
   lines << "inline constexpr std::array<simulation::SegmentSpec, #{route.segments.size}> segments_#{index}{{"
   route.segments.each { |row| lines << "  {#{row.join(', ')} }," }

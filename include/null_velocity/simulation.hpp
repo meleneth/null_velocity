@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string_view>
@@ -28,10 +29,14 @@ struct SegmentSpec {
   int length_mm, turn_degrees, bank_degrees;
   int pitch_degrees{}, sweep_degrees{}; // endpoint grade and cross-section arc
 };
-enum class FeatureKind { boost, barrier };
+enum class FeatureKind { boost, barrier, target };
+constexpr int max_features = 1024;
+constexpr int pulse_range_mm = 80000;
+constexpr int pulse_cooldown_ticks = 12;
 struct Feature {
   FeatureKind kind;
   int distance_mm, lateral_mm, half_width_mm;
+  int points{};
 };
 
 struct TrackOrigin { Vec3 center{}; double heading{}; };
@@ -76,6 +81,7 @@ struct Route {
   Track track;
   int parent{-1}, left{-1}, right{-1};
   int start_mm{}, offset_mm{}; // cumulative distance and lateral position at parent exit
+  int feature_offset{}; // stable global index of the first authored feature
   [[nodiscard]] bool fork() const { return left >= 0; }
 };
 class Course {
@@ -92,6 +98,7 @@ constexpr int steering_max = 1000;
 struct Input {
   int steering{}; // signed analog command in [-steering_max, steering_max]
   bool brake{};
+  bool fire{};
 };
 enum class Phase { racing, finished };
 struct State {
@@ -101,6 +108,12 @@ struct State {
   int speed_mm_per_tick{250};
   int boost_ticks{};
   int boosts{}, impacts{};
+  int score{}, combo{}, combo_ticks{};
+  int shots{}, hits{}, destroyed{};
+  int fire_cooldown{}, beam_ticks{}, beam_end_mm{}, beam_lateral_mm{};
+  bool beam_hit{};
+  std::array<std::uint64_t,max_features/64> destroyed_features{};
+  [[nodiscard]] bool feature_destroyed(int feature_id) const;
   Phase phase{Phase::racing};
   bool operator==(const State&) const = default;
 };
@@ -117,8 +130,14 @@ private:
   const Course* course_{};
   [[nodiscard]] const Track& active_track() const;
   void traverse(int travel_mm, int lateral_mm);
+  [[nodiscard]] int feature_offset() const;
+  void fire_pulse();
+  void mark_destroyed(int feature_id);
   State state_;
 };
+
+// Returns the first live hittable feature in range, or -1. Same query for fire and HUD.
+int pulse_target(const Track& track,const State& state,int feature_offset);
 
 // Stable field-wise FNV-1a fingerprint; no padding or floating point.
 std::uint64_t fingerprint(const State& state);

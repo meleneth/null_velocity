@@ -216,3 +216,44 @@ TEST_CASE("invalid fork references and nonpartitioning child widths are rejected
                          RouteSpec{"right",8000,right,{}}};
   REQUIRE_THROWS_AS(Course(cycle),std::invalid_argument);
 }
+
+TEST_CASE("pulse selects nearest aligned target and destroys it once") {
+  const std::array segments{SegmentSpec{100000,0,0}};
+  const std::array features{
+    Feature{FeatureKind::target,10000,3000,500,250},
+    Feature{FeatureKind::barrier,20000,0,500,100},
+    Feature{FeatureKind::target,30000,0,500,250}};
+  const Track track(16000,segments,features);
+  Race race(track);
+  REQUIRE(pulse_target(track,race.state(),0)==1);
+  race.step({0,false,true});
+  REQUIRE(race.state().feature_destroyed(1));
+  REQUIRE_FALSE(race.state().feature_destroyed(0));
+  REQUIRE(race.state().score==100);
+  REQUIRE(race.state().hits==1);
+  for(int i=0;i<pulse_cooldown_ticks;++i) { race.step({0,false,true}); }
+  REQUIRE(race.state().feature_destroyed(2));
+  REQUIRE(race.state().score==600);
+  REQUIRE(race.state().combo==2);
+  REQUIRE(race.state().hits==2);
+  REQUIRE(race.state().shots==2);
+  for(int i=0;i<1000;++i) { race.step({}); }
+  REQUIRE(race.state().impacts==0);
+  REQUIRE(race.state().score==1100);
+  race.reset();
+  REQUIRE(race.state()==State{});
+}
+TEST_CASE("firing is deterministic across route feature offsets") {
+  const auto course=make_course();
+  std::vector<Input> inputs(5000,{0,false,true});
+  const auto a=replay(course,inputs);
+  const auto b=replay(course,inputs);
+  REQUIRE(a==b);
+  REQUIRE(fingerprint(a)==fingerprint(b));
+  REQUIRE(a.phase==Phase::finished);
+  REQUIRE(a.shots>0);
+  REQUIRE(a.hits>0);
+  REQUIRE(a.score>500);
+  REQUIRE(course.route(1).feature_offset>0);
+  REQUIRE(course.route(2).feature_offset>course.route(1).feature_offset);
+}

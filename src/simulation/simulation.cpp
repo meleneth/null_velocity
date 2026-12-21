@@ -91,9 +91,10 @@ Track::Track(int width_mm, std::span<const SegmentSpec> segments,
     bank = static_cast<double>(spec.bank_degrees) * radians;
     length_mm_ += spec.length_mm;
   }
+  if (features_.size()>static_cast<std::size_t>(max_features)) { throw std::invalid_argument("too many features"); }
   int previous = 0;
   for (const auto& feature : features_) {
-    if (feature.distance_mm <= previous || feature.distance_mm >= length_mm_ ||
+    if (feature.distance_mm <= previous || feature.distance_mm >= length_mm_ || feature.points<0 || feature.points>10000 ||
         feature.half_width_mm <= 0 || feature.half_width_mm > half_width_mm() ||
         feature.lateral_mm < -half_width_mm() + feature.half_width_mm ||
         feature.lateral_mm > half_width_mm() - feature.half_width_mm) {
@@ -195,6 +196,7 @@ Course::Course(std::span<const RouteSpec> specs) {
     }
   }
   routes_.reserve(specs.size());
+  int feature_offset=0;
   for (int i=0;i<count;++i) {
     const auto index=static_cast<std::size_t>(i);
     const auto& spec=specs[index];
@@ -210,8 +212,12 @@ Course::Course(std::span<const RouteSpec> specs) {
       start=previous.start_mm+previous.track.length_mm();
     }
     if (start>100000000) { throw std::invalid_argument("course path too long"); }
+    if (spec.features.size()>static_cast<std::size_t>(max_features-feature_offset)) {
+      throw std::invalid_argument("too many course features");
+    }
     routes_.push_back({spec.name,Track(spec.width_mm,spec.segments,spec.features,anchor),
-                       parent,spec.left,spec.right,start,offsets[index]});
+                       parent,spec.left,spec.right,start,offsets[index],feature_offset});
+    feature_offset+=static_cast<int>(spec.features.size());
     if (routes_.back().track.length_mm()>100000000-start) {
       throw std::invalid_argument("course path too long");
     }
@@ -221,17 +227,71 @@ const Route& Course::route(int id) const {
   return routes_.at(static_cast<std::size_t>(id));
 }
 Course make_course() {
-  static_assert(generated::tracks::schema_version == 3);
+  static_assert(generated::tracks::schema_version == 4);
   return Course(generated::tracks::routes);
 }
 const Track& Race::active_track() const {
   return course_ ? course_->route(state_.route_id).track : *track_;
 }
 
+bool State::feature_destroyed(int feature_id) const {
+  if (feature_id<0 || feature_id>=max_features) { return false; }
+  const auto word=static_cast<std::size_t>(feature_id/64);
+  const auto bit=static_cast<unsigned>(feature_id%64);
+  return (destroyed_features[word] & (std::uint64_t{1}<<bit))!=0;
+}
+
+int pulse_target(const Track& track,const State& state,int offset) {
+  int index=0;
+  for (const auto& item:track.features()) {
+    const int id=offset+index++;
+    if (item.distance_mm<=state.distance_mm || item.kind==FeatureKind::boost ||
+        state.feature_destroyed(id)) { continue; }
+    if (item.distance_mm-state.distance_mm>pulse_range_mm) { break; }
+    const int delta=track.lateral_delta(state.lateral_mm,item.lateral_mm,item.distance_mm);
+    if (std::abs(delta)<=item.half_width_mm+200) { return index-1; }
+  }
+  return -1;
+}
+
+int Race::feature_offset() const {
+  return course_ ? course_->route(state_.route_id).feature_offset : 0;
+}
+void Race::mark_destroyed(int id) {
+  const auto word=static_cast<std::size_t>(id/64);
+  const auto bit=static_cast<unsigned>(id%64);
+  state_.destroyed_features.at(word)|=std::uint64_t{1}<<bit;
+}
+void Race::fire_pulse() {
+  auto& s=state_;
+  const auto& track=active_track();
+  s.fire_cooldown=pulse_cooldown_ticks;
+  s.beam_ticks=5;
+  s.beam_lateral_mm=s.lateral_mm;
+  s.beam_end_mm=std::min(track.length_mm(),s.distance_mm+pulse_range_mm);
+  s.beam_hit=false;
+  ++s.shots;
+  const int hit=pulse_target(track,s,feature_offset());
+  if (hit<0) { return; }
+  const auto& item=track.features()[static_cast<std::size_t>(hit)];
+  mark_destroyed(feature_offset()+hit);
+  s.beam_end_mm=item.distance_mm;
+  s.beam_hit=true;
+  ++s.hits;
+  ++s.destroyed;
+  s.combo=std::min(5,s.combo+1);
+  s.combo_ticks=tick_rate*4;
+  s.score+=item.points*s.combo;
+}
+
 void Race::step(Input input) {
   if (state_.phase == Phase::finished) { return; }
   auto& s = state_;
   ++s.tick;
+  if (s.combo_ticks>0 && --s.combo_ticks==0) { s.combo=0; }
+  if (s.fire_cooldown>0) { --s.fire_cooldown; }
+  if (s.beam_ticks>0) { --s.beam_ticks; }
+  if (input.fire && s.fire_cooldown==0) { fire_pulse(); }
   const int limit = s.boost_ticks > 0 ? boosted_limit : normal_limit;
   if (input.brake) {
     s.speed_mm_per_tick = std::max(100, s.speed_mm_per_tick - 15);
@@ -256,11 +316,14 @@ void Race::step(Input input) {
       const auto& child=course_->route(next);
       s.route_id=next;
       s.distance_mm=0;
+      s.beam_ticks=0;
       const int edge=child.track.half_width_mm()-vehicle_half_width;
       s.lateral_mm=std::clamp(s.lateral_mm-child.offset_mm,-edge,edge);
       if (travel>first) { traverse(travel-first,lateral-first_lateral); }
     } else {
       s.phase=Phase::finished;
+      s.beam_ticks=0;
+      s.score+=500;
     }
   }
 }
@@ -282,7 +345,10 @@ void Race::traverse(int travel_mm,int lateral_mm) {
     s.speed_mm_per_tick=std::max(100,s.speed_mm_per_tick-20);
   }
   const int lateral_change=track.lateral_delta(old_lateral,s.lateral_mm,s.distance_mm);
+  int feature_index=0;
   for (const auto& feature : track.features()) {
+    const int id=feature_offset()+feature_index++;
+    if (s.feature_destroyed(id)) { continue; }
     if (feature.distance_mm<=old_distance || feature.distance_mm>s.distance_mm) { continue; }
     const auto numerator=static_cast<std::int64_t>(lateral_change)*(feature.distance_mm-old_distance);
     const auto crossing=old_lateral+static_cast<int>(numerator/(s.distance_mm-old_distance));
@@ -291,8 +357,13 @@ void Race::traverse(int travel_mm,int lateral_mm) {
     if (feature.kind==FeatureKind::boost) {
       ++s.boosts;
       s.boost_ticks=240;
+      s.score+=feature.points;
     } else {
       ++s.impacts;
+      mark_destroyed(id);
+      s.combo=0;
+      s.combo_ticks=0;
+      s.score=std::max(0,s.score-100);
       s.speed_mm_per_tick=std::max(100,s.speed_mm_per_tick/3);
       s.boost_ticks=0;
     }
@@ -319,6 +390,18 @@ std::uint64_t fingerprint(const State& s) {
   add(static_cast<std::uint64_t>(s.boosts));
   add(static_cast<std::uint64_t>(s.impacts));
   add(static_cast<std::uint64_t>(s.phase));
+  add(static_cast<std::uint64_t>(s.score));
+  add(static_cast<std::uint64_t>(s.combo));
+  add(static_cast<std::uint64_t>(s.combo_ticks));
+  add(static_cast<std::uint64_t>(s.shots));
+  add(static_cast<std::uint64_t>(s.hits));
+  add(static_cast<std::uint64_t>(s.destroyed));
+  add(static_cast<std::uint64_t>(s.fire_cooldown));
+  add(static_cast<std::uint64_t>(s.beam_ticks));
+  add(static_cast<std::uint64_t>(s.beam_end_mm));
+  add(static_cast<std::uint64_t>(s.beam_lateral_mm));
+  add(static_cast<std::uint64_t>(s.beam_hit));
+  for (const auto word:s.destroyed_features) { add(word); }
   return hash;
 }
 State replay(const Track& track, std::span<const Input> inputs) {

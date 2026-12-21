@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <initializer_list>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace presentation {
@@ -34,6 +35,7 @@ constexpr Color road_light{0.11F,0.15F,0.20F,1.0F};
 constexpr Color cyan{0.12F,0.88F,0.96F,1.0F};
 constexpr Color orange{1.0F,0.30F,0.13F,1.0F};
 constexpr Color side{0.20F,0.29F,0.36F,1.0F};
+constexpr Color target_color{0.94F,0.25F,0.80F,1.0F};
 constexpr Color boost_color{0.14F,0.95F,0.56F,1.0F};
 
 // All opaque triangles retain painter order, but are sent in one SDL geometry batch.
@@ -107,6 +109,16 @@ void feature(MeshBatch& batch, const Camera& camera,
     strip(batch,camera,boost_color,back,frame,left,right,0.045);
     const double mid = (left+right)*0.5;
     strip(batch,camera,road_dark,back,frame,mid-0.12,mid+0.12,0.06);
+  } else if (item.kind==simulation::FeatureKind::target) {
+    const double mid=(left+right)*0.5;
+    const double radius=(right-left)*0.5;
+    polygon(batch,camera,target_color,{frame.surface(mid,1.65),frame.surface(mid+radius,0.85),
+      frame.surface(mid,0.15),frame.surface(mid-radius,0.85)});
+    polygon(batch,camera,road_dark,{frame.surface(mid,1.35),frame.surface(mid+radius*0.60,0.85),
+      frame.surface(mid,0.35),frame.surface(mid-radius*0.60,0.85)});
+    polygon(batch,camera,{1.0F,0.85F,0.98F,1.0F},{frame.surface(mid,1.08),
+      frame.surface(mid+radius*0.24,0.85),frame.surface(mid,0.62),
+      frame.surface(mid-radius*0.24,0.85)});
   } else {
     const int count = std::max(1,static_cast<int>(std::ceil((right-left)/0.75)));
     for (int i=0;i<count;++i) {
@@ -119,6 +131,79 @@ void feature(MeshBatch& batch, const Camera& camera,
     }
   }
 }
+std::string route_label(std::string_view name) {
+  std::string label(name);
+  for (auto& c:label) {
+    if (c=='_') { c=' '; }
+    else if (c>='a' && c<='z') { c=static_cast<char>(c-'a'+'A'); }
+  }
+  return label;
+}
+void hud_rect(SDL_Renderer* renderer,float x,float y,float w,float h,
+              Uint8 r,Uint8 g,Uint8 b) {
+  SDL_SetRenderDrawColor(renderer,r,g,b,255);
+  const SDL_FRect rect{x,y,w,h};
+  SDL_RenderFillRect(renderer,&rect);
+}
+void hud_text(SDL_Renderer* renderer,float x,float y,const char* value,
+              Uint8 r=225,Uint8 g=243,Uint8 b=250) {
+  SDL_SetRenderDrawColor(renderer,r,g,b,255);
+  SDL_RenderDebugText(renderer,x,y,value);
+}
+void centered_text(SDL_Renderer* renderer,float x,float y,float width,
+                   std::string value,Uint8 r=225,Uint8 g=243,Uint8 b=250) {
+  const auto max_chars=static_cast<std::size_t>(std::max(0.0F,width/8.0F));
+  if (value.size()>max_chars) { value.resize(max_chars); }
+  hud_text(renderer,x+(width-static_cast<float>(value.size())*8.0F)*0.5F,y,value.c_str(),r,g,b);
+}
+void fork_card(SDL_Renderer* renderer,const simulation::Route& route,float x,float y,
+               float width,bool left_side,bool highlighted) {
+  const Uint8 r=left_side ? 255 : 36;
+  const Uint8 g=left_side ? 108 : 218;
+  const Uint8 b=left_side ? 45 : 238;
+  hud_rect(renderer,x,y,width,41.0F,14,23,38);
+  hud_rect(renderer,x,y,width,highlighted ? 3.0F : 1.0F,r,g,b);
+  centered_text(renderer,x,y+6.0F,width,
+    (left_side ? "< " : "")+route_label(route.name)+(left_side ? "" : " >"),r,g,b);
+  const auto boosts=std::count_if(route.track.features().begin(),route.track.features().end(),
+    [](const simulation::Feature& item){return item.kind==simulation::FeatureKind::boost;});
+  std::array<char,64> detail{};
+  std::snprintf(detail.data(),detail.size(),"%d M / %d BOOSTS",route.track.length_mm()/1000,
+                static_cast<int>(boosts));
+  centered_text(renderer,x,y+18.0F,width,detail.data());
+  if (highlighted) { centered_text(renderer,x,y+30.0F,width,"CURRENT LANE",r,g,b); }
+}
+void fork_hud(SDL_Renderer* renderer,const simulation::Course& course,const simulation::State& state,
+              float screen_width) {
+  constexpr int warning_mm=650000;
+  const auto& route=course.route(state.route_id);
+  const int remaining=route.track.length_mm()-state.distance_mm;
+  const float width=std::min(530.0F,screen_width-24.0F);
+  if (width<160.0F) { return; }
+  const float x=(screen_width-width)*0.5F;
+  constexpr float y=75.0F;
+  if (route.fork() && remaining<=warning_mm) {
+    const bool choose=remaining<=400000 && !route.track.enclosed(state.distance_mm);
+    hud_rect(renderer,x,y,width,79.0F,7,12,22);
+    std::array<char,80> title{};
+    const double seconds=static_cast<double>(remaining)/
+      static_cast<double>(std::max(1,state.speed_mm_per_tick)*simulation::tick_rate);
+    std::snprintf(title.data(),title.size(),"FORK AHEAD: %d M / ~%.1f S",remaining/1000,seconds);
+    centered_text(renderer,x,y+5.0F,width,title.data(),255,227,120);
+    const float card_width=(width-12.0F)*0.5F;
+    fork_card(renderer,course.route(route.left),x+4.0F,y+19.0F,card_width,true,
+              choose && state.lateral_mm<0);
+    fork_card(renderer,course.route(route.right),x+8.0F+card_width,y+19.0F,card_width,false,
+              choose && state.lateral_mm>=0);
+    centered_text(renderer,x,y+64.0F,width,"STEER INTO YOUR CHOSEN HALF BEFORE THE SPLIT");
+    const float progress=1.0F-static_cast<float>(remaining)/static_cast<float>(warning_mm);
+    hud_rect(renderer,x,y+77.0F,width*std::clamp(progress,0.0F,1.0F),2.0F,255,227,120);
+  } else if (route.parent>=0 && state.distance_mm<100000) {
+    hud_rect(renderer,x,y,width,18.0F,7,12,22);
+    centered_text(renderer,x,y+5.0F,width,"ROUTE LOCKED: "+route_label(route.name),120,245,180);
+  }
+}
+
 }
 
 Display::Display() {
@@ -172,7 +257,8 @@ Controls Display::poll() {
   const bool left = keys[SDL_SCANCODE_LEFT] || keys[SDL_SCANCODE_A];
   const bool right = keys[SDL_SCANCODE_RIGHT] || keys[SDL_SCANCODE_D];
   controls.race = {(static_cast<int>(right)-static_cast<int>(left))*simulation::steering_max,
-                   keys[SDL_SCANCODE_DOWN] || keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_SPACE]};
+                   keys[SDL_SCANCODE_DOWN] || keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_SPACE],
+                   keys[SDL_SCANCODE_J] || keys[SDL_SCANCODE_LCTRL]};
   if (gamepad_) {
     const bool pad_left = SDL_GetGamepadButton(gamepad_,SDL_GAMEPAD_BUTTON_DPAD_LEFT);
     const bool pad_right = SDL_GetGamepadButton(gamepad_,SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
@@ -184,6 +270,9 @@ Controls Display::poll() {
     controls.race.brake = controls.race.brake ||
       SDL_GetGamepadButton(gamepad_,SDL_GAMEPAD_BUTTON_EAST) ||
       SDL_GetGamepadAxis(gamepad_,SDL_GAMEPAD_AXIS_LEFT_TRIGGER)>8000;
+    controls.race.fire=controls.race.fire ||
+      SDL_GetGamepadButton(gamepad_,SDL_GAMEPAD_BUTTON_SOUTH) ||
+      SDL_GetGamepadAxis(gamepad_,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)>8000;
     const bool start = SDL_GetGamepadButton(gamepad_,SDL_GAMEPAD_BUTTON_START);
     controls.restart = controls.restart || (start && !restart_held_);
     controls.quit = controls.quit || SDL_GetGamepadButton(gamepad_,SDL_GAMEPAD_BUTTON_BACK);
@@ -286,12 +375,14 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
       polygon(batch,camera,edge_color,{a.surface(-half,5.7),a.surface(half,5.7),
                                      a.surface(half,6.0),a.surface(-half,6.0)});
     }
+    int feature_index=0;
     for (const auto& item : road.features()) {
-      if (item.distance_mm >= start && item.distance_mm < end) {
+      const int id=patch.route->feature_offset+feature_index++;
+      if (!state.feature_destroyed(id) && item.distance_mm >= start && item.distance_mm < end) {
         feature(batch,camera,road,item);
       }
     }
-    if (patch.route->fork() && road.length_mm()-start<=120000) {
+    if (patch.route->fork() && road.length_mm()-start<=350000) {
       // Color-coded route guidance, with both lanes meeting their branch surface exactly.
       strip(batch,camera,orange,a,b,-half+0.5,-half+0.72,0.075);
       strip(batch,camera,cyan,a,b,half-0.72,half-0.5,0.075);
@@ -307,6 +398,25 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
       } else {
         strip(batch,camera,boost_color,marker,b,-half,half,0.03);
       }
+    }
+  }
+
+  if (state.beam_ticks>0 && state.route_id==position.route_id &&
+      static_cast<double>(state.beam_end_mm)>distance_mm+1800.0) {
+    const double beam_x=static_cast<double>(state.beam_lateral_mm)/1000.0;
+    const Color beam_color=state.beam_hit ? Color{1.0F,0.76F,0.25F,1.0F} :
+                                          Color{0.43F,0.95F,1.0F,1.0F};
+    const int beam_start=static_cast<int>(distance_mm)+1800;
+    for (int start=beam_start;start<state.beam_end_mm;start+=4000) {
+      const auto a=track.sample(static_cast<double>(start));
+      const auto b=track.sample(static_cast<double>(std::min(start+4000,state.beam_end_mm)));
+      strip(batch,camera,beam_color,a,b,beam_x-0.075,beam_x+0.075,0.75);
+    }
+    if (state.beam_hit) {
+      const auto impact=track.sample(static_cast<double>(state.beam_end_mm));
+      polygon(batch,camera,beam_color,{impact.surface(beam_x,1.55),
+        impact.surface(beam_x+0.55,0.75),impact.surface(beam_x,0.05),
+        impact.surface(beam_x-0.55,0.75)});
     }
   }
 
@@ -339,26 +449,31 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
   std::snprintf(line.data(),line.size(),"BOOST %d  |  IMPACTS %d  |  %05.1f S",
                 state.boosts,state.impacts,static_cast<double>(state.tick)/simulation::tick_rate);
   SDL_RenderDebugText(renderer_,12.0F,40.0F,line.data());
-  if (current_route.fork() && current_route.track.length_mm()-state.distance_mm<=180000) {
-    const auto left_name=course.route(current_route.left).name;
-    const auto right_name=course.route(current_route.right).name;
-    std::snprintf(line.data(),line.size(),"LEFT %.*s   |   RIGHT %.*s",
-      static_cast<int>(left_name.size()),left_name.data(),static_cast<int>(right_name.size()),right_name.data());
-    SDL_RenderDebugText(renderer_,12.0F,54.0F,line.data());
-  } else if (current_route.track.enclosed(state.distance_mm)) {
-    SDL_RenderDebugText(renderer_,12.0F,54.0F,"ENCLOSED / FULL SURFACE TRAVERSAL");
+  std::snprintf(line.data(),line.size(),"SCORE %06d  |  COMBO X%d  |  HITS %d",
+                state.score,std::max(1,state.combo),state.hits);
+  hud_text(renderer_,12.0F,54.0F,line.data(),255,225,135);
+  if (state.phase==simulation::Phase::racing) {
+    const int lock=simulation::pulse_target(current_route.track,state,current_route.feature_offset);
+    const std::string status=state.fire_cooldown>0 ? (lock>=0 ? "TARGET IN RANGE / RECHARGING" : "PULSE RECHARGING") :
+      (lock>=0 ? "TARGET IN RANGE / FIRE" : "PULSE READY / 80 M RANGE");
+    centered_text(renderer_,0.0F,h*0.5F-32.0F,w*0.5F,status,
+                  lock>=0 ? 255 : 115,lock>=0 ? 162 : 225,lock>=0 ? 64 : 245);
   }
+  fork_hud(renderer_,course,state,w*0.5F);
   if (state.boost_ticks>0) {
     SDL_SetRenderDrawColor(renderer_,80,255,160,255);
     SDL_RenderDebugText(renderer_,12.0F,66.0F,"BOOST ACTIVE");
   }
   if (state.phase==simulation::Phase::finished) {
-    SDL_RenderDebugText(renderer_,12.0F,80.0F,"COURSE COMPLETE - R / START TO RESTART");
+    std::snprintf(line.data(),line.size(),"COURSE COMPLETE  |  SCORE %d  |  %d/%d HITS",
+                  state.score,state.hits,state.shots);
+    centered_text(renderer_,0.0F,100.0F,w*0.5F,line.data(),120,245,180);
+    centered_text(renderer_,0.0F,114.0F,w*0.5F,"R / START TO RESTART");
   }
   SDL_SetRenderDrawColor(renderer_,225,243,250,255);
   SDL_RenderDebugText(renderer_,12.0F,h*0.5F-16.0F,gamepad_
-    ? "STICK / D-PAD STEER  |  LT / EAST BRAKE  |  START RESTART  |  BACK QUIT"
-    : "A/D OR ARROWS STEER  |  SPACE BRAKE  |  R RESTART  |  ESC QUIT");
+    ? "STICK STEER | RT / SOUTH FIRE | LT BRAKE | START RESTART"
+    : "A/D STEER | J / CTRL FIRE | SPACE BRAKE | R RESTART | ESC QUIT");
   SDL_SetRenderScale(renderer_,1.0F,1.0F);
   SDL_RenderPresent(renderer_);
 }

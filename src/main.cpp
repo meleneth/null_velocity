@@ -17,7 +17,8 @@ int main(int argc, char** argv) {
       while (race.state().phase != simulation::Phase::finished) { race.step({}); }
       std::cout << "ticks=" << race.state().tick << " hash="
                 << simulation::fingerprint(race.state()) << " route="
-                << course.route(race.state().route_id).name << '\n';
+                << course.route(race.state().route_id).name << " score="
+                << race.state().score << '\n';
       return 0;
     }
 
