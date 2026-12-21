@@ -30,4 +30,6 @@ Feral actions require a clean Git working tree. Generators commit each logical c
 - Recipe `eventpp` (`v0.1.3`) links `eventpp::eventpp` to `simulation`.
 <!-- feral:entry:7573653a6a736f6e3a73696d756c6174696f6e -->
 - Recipe `json` (`v3.11.3`) links `nlohmann_json::nlohmann_json` to `simulation`.
+<!-- feral:entry:7573653a666d743a6e756c6c5f76656c6f63697479 -->
+- Recipe `fmt` (`12.1.0`) links `fmt::fmt` to `null_velocity`.
 <!-- feral:capabilities:end -->
