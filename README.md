@@ -38,4 +38,6 @@ Feral actions require a clean Git working tree. Generators commit each logical c
 - Recipe `sdl_ttf` (`release-3.2.2`) links `SDL3_ttf::SDL3_ttf` to `presentation`.
 <!-- feral:entry:636174636832 -->
 - Catch2 v3.5.2; run `feral test` or CTest. Tests live in `tests/`.
+<!-- feral:entry:6c696e6b3a6e756c6c5f76656c6f636974793a73696d756c6174696f6e -->
+- `null_velocity` privately links `simulation`.
 <!-- feral:capabilities:end -->
