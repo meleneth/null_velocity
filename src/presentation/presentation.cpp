@@ -1,0 +1,1 @@
+namespace presentation { void placeholder() {} }
