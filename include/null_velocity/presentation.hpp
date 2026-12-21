@@ -38,6 +38,7 @@ private:
   void connect_gamepad();
   SDL_Gamepad* gamepad_{};
   bool restart_held_{};
+  bool fullscreen_{};
   SDL_Window* window_{};
   SDL_Renderer* renderer_{};
 };

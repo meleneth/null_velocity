@@ -14,11 +14,11 @@ Dir.mktmpdir("null-velocity-track-tests") do |dir|
   _, stderr, status = run_generator(generator, course, output)
   abort stderr unless status.success?
   bytes = File.binread(output)
-  abort "incorrect schema" unless bytes.include?("schema_version = 5")
-  abort "incorrect segment catalog" unless bytes.include?("SegmentSpec, 8>")
-  abort "incorrect vehicle catalog" unless bytes.include?("VehicleSpec, 8>")
-  abort "incorrect route catalog" unless bytes.include?("RouteSpec, 3>")
-  abort "incorrect feature catalog" unless bytes.include?("Feature, 19>")
+  abort "incorrect schema" unless bytes.include?("schema_version = 6")
+  abort "incorrect segment catalog" unless bytes.include?("SegmentSpec, 16>")
+  abort "incorrect vehicle catalog" unless bytes.include?("VehicleSpec, 17>")
+  abort "incorrect route catalog" unless bytes.include?("RouteSpec, 7>")
+  abort "incorrect feature catalog" unless bytes.include?("Feature, 37>")
   _, stderr, status = run_generator(generator, course, output)
   abort stderr unless status.success? && bytes == File.binread(output)
 

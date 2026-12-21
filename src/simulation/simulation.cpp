@@ -237,7 +237,7 @@ Course::Course(std::span<const RouteSpec> specs) {
     }
     routes_.push_back({spec.name,Track(spec.width_mm,spec.segments,spec.features,anchor),
                        parent,spec.left,spec.right,start,offsets[index],feature_offset,vehicle_offset,
-                       std::vector<VehicleSpec>(spec.vehicles.begin(),spec.vehicles.end())});
+                       std::vector<VehicleSpec>(spec.vehicles.begin(),spec.vehicles.end()),spec.theme});
     const auto& built=routes_.back();
     for (const auto& vehicle:built.vehicles) {
       if (vehicle.distance_mm<=0 || vehicle.distance_mm>=built.track.length_mm() ||
@@ -261,7 +261,7 @@ const Route& Course::route(int id) const {
   return routes_.at(static_cast<std::size_t>(id));
 }
 Course make_course() {
-  static_assert(generated::tracks::schema_version == 5);
+  static_assert(generated::tracks::schema_version == 6);
   return Course(generated::tracks::routes);
 }
 const Track& Race::active_track() const {
@@ -308,12 +308,18 @@ PulseContact pulse_contact(const Route& route,const State& state) {
   return result;
 }
 
+void Race::emit(EffectKind kind,int distance_mm,int lateral_mm,int end_mm) {
+  auto& s=state_;
+  s.effects[s.next_effect]={kind,s.tick,s.route_id,distance_mm,lateral_mm,end_mm};
+  s.next_effect=(s.next_effect+1U)%static_cast<unsigned>(effect_slots);
+}
 void Race::damage(int amount,int piercing) {
   auto& s=state_;
   const int shield_loss=std::min(s.shield,amount-std::min(amount,piercing));
   s.shield-=shield_loss;
   s.hull=std::max(0,s.hull-(amount-shield_loss));
   s.damage_flash=36;
+  emit(EffectKind::impact,s.distance_mm,s.lateral_mm);
   s.combo=0;
   s.combo_ticks=0;
   s.score=std::max(0,s.score-100);
@@ -359,6 +365,7 @@ void Race::update_vehicles() {
     if (actor.warning_ticks>0) {
       if (--actor.warning_ticks==0) {
         actor.cooldown=180;
+        if (ahead>4000 && ahead<160000) { emit(EffectKind::hostile_fire,actor.distance_mm,actor.aim_lateral_mm,s.distance_mm); }
         if (ahead>4000 && ahead<160000 &&
             std::abs(route.track.lateral_delta(s.lateral_mm,actor.aim_lateral_mm,s.distance_mm))<=1200) {
           ++s.hostile_hits;
@@ -416,7 +423,7 @@ void Race::fire_pulse() {
   auto& s=state_;
   const auto& track=active_track();
   s.fire_cooldown=pulse_cooldown_ticks;
-  s.beam_ticks=5;
+  s.beam_ticks=9;
   s.beam_lateral_mm=s.lateral_mm;
   s.beam_end_mm=std::min(track.length_mm(),s.distance_mm+pulse_range_mm);
   s.beam_hit=false;
@@ -440,6 +447,7 @@ void Race::fire_pulse() {
     points=item.points;
   }
   s.beam_hit=true;
+  emit(EffectKind::blast,s.beam_end_mm,s.beam_lateral_mm);
   ++s.hits;
   ++s.destroyed;
   s.combo=std::min(5,s.combo+1);
@@ -527,10 +535,12 @@ void Race::traverse(int travel_mm,int lateral_mm) {
       s.shield=std::min(100,s.shield+45);
       s.hull=std::min(100,s.hull+25);
       s.score+=feature.points;
+      emit(EffectKind::repair,s.distance_mm,s.lateral_mm);
     } else if (feature.kind==FeatureKind::boost) {
       ++s.boosts;
       s.boost_ticks=240;
       s.score+=feature.points;
+      emit(EffectKind::boost,s.distance_mm,s.lateral_mm);
     } else {
       ++s.impacts;
       mark_destroyed(id);
@@ -582,6 +592,12 @@ std::uint64_t fingerprint(const State& s) {
   for (const auto& part:s.debris) {
     add(part.tick);
     for (const int value:{part.route_id,part.distance_mm,part.lateral_mm}) { add(static_cast<std::uint64_t>(value)); }
+  }
+  add(s.next_effect);
+  for (const auto& effect:s.effects) {
+    add(static_cast<std::uint64_t>(effect.kind));
+    add(effect.tick);
+    for (const int value:{effect.route_id,effect.distance_mm,effect.lateral_mm,effect.end_mm}) { add(static_cast<std::uint64_t>(value)); }
   }
   for (const auto& actor:s.vehicles) {
     add(static_cast<std::uint64_t>(actor.phase));

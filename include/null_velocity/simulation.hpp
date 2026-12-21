@@ -85,6 +85,8 @@ struct VehicleState {
   bool operator==(const VehicleState&) const = default;
 };
 
+enum class Theme { relay, furnace, copper, prism, sky };
+
 // A rooted, directed split tree. Joins currently require flat, open parent exits.
 struct RouteSpec {
   std::string_view name;
@@ -93,6 +95,7 @@ struct RouteSpec {
   std::span<const Feature> features;
   int left{-1}, right{-1};
   std::span<const VehicleSpec> vehicles{};
+  Theme theme{Theme::relay};
 };
 struct Route {
   std::string_view name;
@@ -102,6 +105,7 @@ struct Route {
   int feature_offset{}; // stable global index of the first authored feature
   int vehicle_offset{};
   std::vector<VehicleSpec> vehicles;
+  Theme theme{Theme::relay};
   [[nodiscard]] bool fork() const { return left >= 0; }
 };
 class Course {
@@ -128,6 +132,14 @@ struct DetachedPart {
   int route_id{},distance_mm{},lateral_mm{};
   bool operator==(const DetachedPart&) const = default;
 };
+enum class EffectKind { none, blast, impact, boost, repair, hostile_fire };
+struct Effect {
+  EffectKind kind{EffectKind::none};
+  std::uint64_t tick{};
+  int route_id{},distance_mm{},lateral_mm{},end_mm{};
+  bool operator==(const Effect&) const = default;
+};
+constexpr int effect_slots=48;
 struct State {
   std::uint64_t tick{};
   int distance_mm{}, lateral_mm{}, lateral_velocity{}; // current route coordinates
@@ -143,6 +155,8 @@ struct State {
   unsigned parts{all_parts};
   int damage_flash{};
   std::array<DetachedPart,part_count> debris{};
+  std::array<Effect,effect_slots> effects{};
+  unsigned next_effect{};
   std::array<VehicleState,max_vehicles> vehicles{};
   std::array<std::uint64_t,max_features/64> destroyed_features{};
   [[nodiscard]] bool feature_destroyed(int feature_id) const;
@@ -168,6 +182,7 @@ private:
   void update_vehicles();
   void collide_vehicles(int old_distance,int old_lateral);
   void damage(int amount,int piercing);
+  void emit(EffectKind kind,int distance_mm,int lateral_mm,int end_mm=0);
   State state_;
 };
 

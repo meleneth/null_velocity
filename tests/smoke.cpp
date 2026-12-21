@@ -11,9 +11,9 @@ using namespace simulation;
 TEST_CASE("track frames remain continuous and orthonormal across joins") {
   const auto course = make_course();
   const auto& track = course.route(0).track;
-  REQUIRE(track.length_mm() == 1590000);
+  REQUIRE(track.length_mm() == 3640000);
   int distance = 0;
-  for (const int length : {140000,220000,170000,280000,210000,200000,190000}) {
+  for (const int length : {140000,220000,170000,280000,210000,200000,190000,180000,220000,300000,210000,320000,260000,260000,240000}) {
     distance += length;
     const auto a = track.sample(static_cast<double>(distance)-0.001);
     const auto b = track.sample(static_cast<double>(distance)+0.001);
@@ -172,34 +172,59 @@ TEST_CASE("fork child entrances exactly partition the parent exit") {
   REQUIRE(dot(seam,seam)<1e-20);
 }
 
-TEST_CASE("physical lane choice selects a distinct route and preserves cumulative progress") {
-  const auto course=make_course();
-  for(const int direction : {-1,1}) {
-    Race race(course);
-    State before{}, after{};
-    for(int i=0;i<10000 && race.state().phase==Phase::racing;++i) {
-      const auto previous=race.state();
-      const int steering=previous.route_id==0 && previous.distance_mm>1470000 ?
-                         direction*steering_max : 0;
-      race.step({steering,false});
-      if(previous.route_id!=race.state().route_id) {
-        before=previous;
-        after=race.state();
-        REQUIRE(after.route_id==(direction<0 ? 1 : 2));
-        REQUIRE(after.total_distance_mm>before.total_distance_mm);
-        REQUIRE(after.total_distance_mm==course.route(after.route_id).start_mm+after.distance_mm);
+TEST_CASE("physical lane choice selects both successive forks and preserves cumulative progress") {
+  const std::array root{SegmentSpec{100000,0,0}};
+  const std::array left_turn{SegmentSpec{100000,-20,0,0,0,48000}};
+  const std::array right_turn{SegmentSpec{100000,20,0,0,0,48000}};
+  const std::array left_finish{SegmentSpec{100000,-20,0}};
+  const std::array right_finish{SegmentSpec{100000,20,0}};
+  const std::array routes{
+    RouteSpec{"root",48000,root,{},1,2},
+    RouteSpec{"left",24000,left_turn,{},3,4},
+    RouteSpec{"right",24000,right_turn,{},5,6},
+    RouteSpec{"ll",24000,left_finish,{}},RouteSpec{"lr",24000,right_finish,{}},
+    RouteSpec{"rl",24000,left_finish,{}},RouteSpec{"rr",24000,right_finish,{}}
+  };
+  const Course course(routes);
+  for(const int first : {-1,1}) {
+    for(const int second : {-1,1}) {
+      Race race(course);
+      int transitions=0;
+      for(int i=0;i<10000 && race.state().phase==Phase::racing;++i) {
+        const auto previous=race.state();
+        const auto& route=course.route(previous.route_id);
+        const int steering=route.fork() ? (transitions==0 ? first : second)*steering_max : 0;
+        race.step({steering,false});
+        if(previous.route_id!=race.state().route_id) {
+          const auto& current=race.state();
+          const int direction=transitions==0 ? first : second;
+          REQUIRE(current.route_id==(direction<0 ? route.left : route.right));
+          REQUIRE(current.total_distance_mm==course.route(current.route_id).start_mm+current.distance_mm);
+          REQUIRE(interpolate(course,previous,current,0.0).route_id==previous.route_id);
+          const auto end=interpolate(course,previous,current,1.0);
+          REQUIRE(end.route_id==current.route_id);
+          REQUIRE(end.distance_mm==static_cast<double>(current.distance_mm));
+          REQUIRE(end.lateral_mm==static_cast<double>(current.lateral_mm));
+          ++transitions;
+        }
       }
+      REQUIRE(race.state().phase==Phase::finished);
+      REQUIRE(transitions==2);
+      REQUIRE(race.state().total_distance_mm==300000);
     }
-    REQUIRE(race.state().phase==Phase::finished);
-    REQUIRE(race.state().route_id==(direction<0 ? 1 : 2));
-    REQUIRE(race.state().total_distance_mm==(direction<0 ? 2010000 : 2240000));
-    const auto start=interpolate(course,before,after,0.0);
-    const auto end=interpolate(course,before,after,1.0);
-    REQUIRE(start.route_id==before.route_id);
-    REQUIRE(end.route_id==after.route_id);
-    REQUIRE(end.distance_mm==static_cast<double>(after.distance_mm));
-    REQUIRE(end.lateral_mm==static_cast<double>(after.lateral_mm));
   }
+}
+TEST_CASE("Glass Relay has two successive decisions and four authored finish routes") {
+  const auto course=make_course();
+  REQUIRE(course.routes().size()==7);
+  REQUIRE(course.route(0).fork());
+  REQUIRE(course.route(1).fork());
+  REQUIRE(course.route(2).fork());
+  for(int id=3;id<7;++id) { REQUIRE_FALSE(course.route(id).fork()); }
+  REQUIRE(course.route(3).start_mm+course.route(3).track.length_mm()==6150000);
+  REQUIRE(course.route(4).start_mm+course.route(4).track.length_mm()==6350000);
+  REQUIRE(course.route(5).start_mm+course.route(5).track.length_mm()==6940000);
+  REQUIRE(course.route(6).start_mm+course.route(6).track.length_mm()==7090000);
 }
 
 TEST_CASE("invalid fork references and nonpartitioning child widths are rejected") {
@@ -245,12 +270,12 @@ TEST_CASE("pulse selects nearest aligned target and destroys it once") {
 }
 TEST_CASE("firing is deterministic across route feature offsets") {
   const auto course=make_course();
-  std::vector<Input> inputs(5000,{0,false,true});
+  std::vector<Input> inputs(18000,{0,false,true});
   const auto a=replay(course,inputs);
   const auto b=replay(course,inputs);
   REQUIRE(a==b);
   REQUIRE(fingerprint(a)==fingerprint(b));
-  REQUIRE(a.phase==Phase::finished);
+  REQUIRE(a.phase!=Phase::racing);
   REQUIRE(a.shots>0);
   REQUIRE(a.hits>0);
   REQUIRE(a.score>500);

@@ -3,10 +3,12 @@ require "tempfile"
 
 class RouteBuilder
   WIDTHS = { small: 16_000, medium: 24_000, big: 48_000 }.freeze
-  attr_reader :name, :width, :segments, :features, :children, :vehicles
+  attr_reader :name, :width, :segments, :features, :children, :vehicles, :theme
 
-  def initialize(name, width)
+  def initialize(name, width, theme)
     @name = name
+    @theme = theme.to_sym
+    raise ArgumentError, "unknown visual theme" unless %i[relay furnace copper prism sky].include?(@theme)
     @width = resolve_width(width)
     @segments = []
     @features = []
@@ -139,11 +141,11 @@ class Catalog
     @routes = []
   end
 
-  def track(name, width: :medium, &block)
+  def track(name, width: :medium, theme: :relay, &block)
     name = name.to_s
     raise ArgumentError, "invalid track identifier" unless /\A[a-z][a-z0-9_]*\z/.match?(name)
     raise ArgumentError, "duplicate track #{name}" if routes.any? { |route| route.name == name }
-    route = RouteBuilder.new(name, width)
+    route = RouteBuilder.new(name, width, theme)
     route.instance_eval(&block)
     route.validate!
     routes << route
@@ -182,7 +184,7 @@ catalog.instance_eval(File.read(input), input, 1)
 catalog.validate!
 
 lines = ["#pragma once", "#include <array>", "namespace generated::tracks {",
-         "inline constexpr int schema_version = 5;"]
+         "inline constexpr int schema_version = 6;"]
 catalog.routes.each_with_index do |route, index|
   lines << "inline constexpr std::array<simulation::SegmentSpec, #{route.segments.size}> segments_#{index}{{"
   route.segments.each { |row| lines << "  {#{row.join(', ')} }," }
@@ -202,7 +204,7 @@ lines << "inline constexpr std::array<simulation::RouteSpec, #{catalog.routes.si
 catalog.routes.each_with_index do |route, index|
   children = route.children.map { |name| catalog.routes.index { |child| child.name == name } }
   left, right = children.empty? ? [-1, -1] : children
-  lines << "  {\"#{route.name}\", #{route.width}, segments_#{index}, features_#{index}, #{left}, #{right}, vehicles_#{index}},"
+  lines << "  {\"#{route.name}\", #{route.width}, segments_#{index}, features_#{index}, #{left}, #{right}, vehicles_#{index}, simulation::Theme::#{route.theme}},"
 end
 lines << "}};"
 lines << "}"

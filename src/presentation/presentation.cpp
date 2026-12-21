@@ -39,6 +39,22 @@ constexpr Color side{0.20F,0.29F,0.36F,1.0F};
 constexpr Color target_color{0.94F,0.25F,0.80F,1.0F};
 constexpr Color boost_color{0.14F,0.95F,0.56F,1.0F};
 
+struct Palette { Color dark,light,structure,accent; Uint8 sky_r,sky_g,sky_b; };
+Palette palette(simulation::Theme theme) {
+  switch (theme) {
+  case simulation::Theme::furnace: return {{0.14F,0.075F,0.065F,1},{0.21F,0.105F,0.08F,1},
+    {0.34F,0.14F,0.10F,1},{1.0F,0.34F,0.12F,1},31,9,17};
+  case simulation::Theme::copper: return {{0.12F,0.105F,0.075F,1},{0.2F,0.15F,0.09F,1},
+    {0.33F,0.24F,0.14F,1},{1.0F,0.67F,0.27F,1},22,14,12};
+  case simulation::Theme::prism: return {{0.095F,0.07F,0.17F,1},{0.15F,0.105F,0.24F,1},
+    {0.23F,0.18F,0.36F,1},{0.80F,0.31F,1.0F,1},16,9,32};
+  case simulation::Theme::sky: return {{0.06F,0.14F,0.19F,1},{0.09F,0.21F,0.27F,1},
+    {0.14F,0.31F,0.40F,1},{0.19F,0.92F,1.0F,1},7,23,39};
+  case simulation::Theme::relay: return {road_dark,road_light,side,cyan,8,13,26};
+  }
+  return {road_dark,road_light,side,cyan,8,13,26};
+}
+
 // All opaque triangles retain painter order, but are sent in one SDL geometry batch.
 struct MeshBatch {
   std::vector<SDL_Vertex> vertices;
@@ -107,35 +123,105 @@ void strip(MeshBatch& batch,const Camera& camera,Color color,
   strip_v(batch,camera,color,a,b,left,right,left,right,height);
 }
 
+constexpr double tau=6.283185307179586;
+void ring(MeshBatch& batch,const Camera& camera,Vec3 center,Vec3 right,Vec3 up,
+          double radius,double thickness,Color color,int slices=20) {
+  const double inner=std::max(0.0,radius-thickness);
+  for(int i=0;i<slices;++i) {
+    const double a=tau*static_cast<double>(i)/slices;
+    const double b=tau*static_cast<double>(i+1)/slices;
+    const Vec3 d=right*std::cos(a)+up*std::sin(a);
+    const Vec3 e=right*std::cos(b)+up*std::sin(b);
+    polygon(batch,camera,color,{center+d*inner,center+d*radius,center+e*radius,center+e*inner});
+  }
+}
+void spark(MeshBatch& batch,const Camera& camera,Vec3 location,double size,Color color) {
+  const Vec3 x=camera.right*size,y=camera.up*size;
+  polygon(batch,camera,color,{location+x,location+y,location-x,location-y});
+}
+void draw_effect(MeshBatch& batch,const Camera& camera,const simulation::Course& course,
+                 const simulation::State& state,const simulation::Effect& effect) {
+  if(effect.kind==simulation::EffectKind::none || effect.tick==0 || state.tick<effect.tick) { return; }
+  const double age=static_cast<double>(state.tick-effect.tick)/simulation::tick_rate;
+  if(age>0.85) { return; }
+  const auto& track=course.route(effect.route_id).track;
+  const auto frame=track.sample(static_cast<double>(effect.distance_mm));
+  const double lateral=static_cast<double>(effect.lateral_mm)/1000.0;
+  const Vec3 center=frame.surface(lateral,1.1);
+  const double depth=dot(center-camera.eye,camera.forward);
+  if(depth < -20.0 || depth>500.0) { return; }
+  if (effect.kind==simulation::EffectKind::hostile_fire) {
+    if (age>0.16) { return; }
+    for(int at=effect.end_mm;at<effect.distance_mm;at+=5000) {
+      const auto a=track.sample(static_cast<double>(at));
+      const auto b=track.sample(static_cast<double>(std::min(at+5000,effect.distance_mm)));
+      strip(batch,camera,orange,a,b,lateral-0.6,lateral+0.6,0.8);
+      polygon(batch,camera,{1.0F,0.45F,0.15F,1.0F},{a.surface(lateral,0.2),a.surface(lateral,1.35),
+        b.surface(lateral,1.35),b.surface(lateral,0.2)});
+    }
+    return;
+  }
+  const bool blast=effect.kind==simulation::EffectKind::blast || effect.kind==simulation::EffectKind::impact;
+  const Color color=blast ? Color{1.0F,0.51F,0.15F,1.0F} :
+    (effect.kind==simulation::EffectKind::repair ? cyan : boost_color);
+  const double radius=(blast?1.0:0.7)+age*(blast?12.0:8.0);
+  ring(batch,camera,center,camera.right,camera.up,radius,std::max(0.08,0.45-age*0.38),color);
+  ring(batch,camera,center,camera.right,camera.up,radius*0.64,0.17,{1.0F,0.95F,0.68F,1.0F},16);
+  const int count=blast?22:12;
+  for(int i=0;i<count;++i) {
+    const double angle=static_cast<double>(i)*2.399963+static_cast<double>(effect.tick%97)*0.09;
+    const double velocity=5.0+static_cast<double>((i*13)%12);
+    const Vec3 direction=frame.right*std::cos(angle)+frame.up*std::sin(angle);
+    const Vec3 particle=center+direction*(age*velocity)+frame.forward*(age*static_cast<double>(i%7-3)*2.0);
+    spark(batch,camera,particle,std::max(0.025,0.30*(1.0-age/0.85)),
+          i%3==0 ? Color{1.0F,0.95F,0.75F,1.0F} : color);
+  }
+}
+
 void feature(MeshBatch& batch, const Camera& camera,
-             const simulation::Track& track, const simulation::Feature& item) {
+             const simulation::Track& track, const simulation::Feature& item,double animation) {
   const double at = static_cast<double>(item.distance_mm);
   const double left = static_cast<double>(item.lateral_mm-item.half_width_mm)/1000.0;
   const double right = static_cast<double>(item.lateral_mm+item.half_width_mm)/1000.0;
   const auto frame = track.sample(at);
   if (item.kind == simulation::FeatureKind::boost) {
-    const auto back = track.sample(at-1800.0);
-    strip(batch,camera,boost_color,back,frame,left,right,0.045);
-    const double mid = (left+right)*0.5;
-    strip(batch,camera,road_dark,back,frame,mid-0.12,mid+0.12,0.06);
+    const auto back=track.sample(at-9000.0);
+    strip(batch,camera,{0.04F,0.36F,0.25F,1.0F},back,frame,left,right,0.045);
+    const double mid=(left+right)*0.5;
+    for(int i=0;i<5;++i) {
+      const double offset=static_cast<double>(i)*1600.0+std::fmod(animation*7500.0,1600.0);
+      const auto a=track.sample(at-9000.0+offset);
+      const auto b=track.sample(at-8300.0+offset);
+      polygon(batch,camera,boost_color,{a.surface(left,0.07),a.surface(right,0.07),
+        b.surface(mid,0.10)});
+    }
   } else if (item.kind==simulation::FeatureKind::repair) {
     const double mid=(left+right)*0.5;
-    const auto back=track.sample(at-1700.0);
-    strip(batch,camera,{0.32F,0.87F,1.0F,1.0F},back,frame,left,right,0.06);
-    polygon(batch,camera,{0.85F,1.0F,1.0F,1.0F},{frame.surface(mid-0.20,1.5),
-      frame.surface(mid+0.20,1.5),frame.surface(mid+0.20,0.1),frame.surface(mid-0.20,0.1)});
-    polygon(batch,camera,{0.85F,1.0F,1.0F,1.0F},{frame.surface(left,1.0),frame.surface(right,1.0),
-      frame.surface(right,0.6),frame.surface(left,0.6)});
+    const Vec3 center=frame.surface(mid,1.25+0.3*std::sin(animation*4.0));
+    const Vec3 right_axis=frame.surface_right(mid)*std::cos(animation*2.3)+frame.forward*std::sin(animation*2.3);
+    const Vec3 up_axis=frame.surface_up(mid);
+    ring(batch,camera,center,right_axis,up_axis,1.7,0.16,cyan);
+    polygon(batch,camera,{0.85F,1.0F,1.0F,1.0F},{center-right_axis*0.22-up_axis*1.05,
+      center+right_axis*0.22-up_axis*1.05,center+right_axis*0.22+up_axis*1.05,center-right_axis*0.22+up_axis*1.05});
+    polygon(batch,camera,{0.85F,1.0F,1.0F,1.0F},{center-right_axis*1.05-up_axis*0.22,
+      center+right_axis*1.05-up_axis*0.22,center+right_axis*1.05+up_axis*0.22,center-right_axis*1.05+up_axis*0.22});
   } else if (item.kind==simulation::FeatureKind::target) {
     const double mid=(left+right)*0.5;
-    const double radius=(right-left)*0.5;
-    polygon(batch,camera,target_color,{frame.surface(mid,1.65),frame.surface(mid+radius,0.85),
-      frame.surface(mid,0.15),frame.surface(mid-radius,0.85)});
-    polygon(batch,camera,road_dark,{frame.surface(mid,1.35),frame.surface(mid+radius*0.60,0.85),
-      frame.surface(mid,0.35),frame.surface(mid-radius*0.60,0.85)});
-    polygon(batch,camera,{1.0F,0.85F,0.98F,1.0F},{frame.surface(mid,1.08),
-      frame.surface(mid+radius*0.24,0.85),frame.surface(mid,0.62),
-      frame.surface(mid-radius*0.24,0.85)});
+    const double radius=std::max(1.1,(right-left)*0.65);
+    const Vec3 center=frame.surface(mid,1.35+0.25*std::sin(animation*5.0+at/100000.0));
+    const Vec3 up_axis=frame.surface_up(mid);
+    const double angle=animation*3.1+at/30000.0;
+    const Vec3 spin=frame.surface_right(mid)*std::cos(angle)+frame.forward*std::sin(angle);
+    const Vec3 cross_axis=frame.surface_right(mid)*std::sin(angle)-frame.forward*std::cos(angle);
+    for(const Vec3 axis:{spin,cross_axis}) {
+      polygon(batch,camera,target_color,{center+up_axis*radius,center+axis*radius,
+        center-up_axis*radius,center-axis*radius});
+      polygon(batch,camera,road_dark,{center+up_axis*(radius*0.70),center+axis*(radius*0.70),
+        center-up_axis*(radius*0.70),center-axis*(radius*0.70)});
+      polygon(batch,camera,{1.0F,0.85F,0.98F,1.0F},{center+up_axis*(radius*0.42),center+axis*(radius*0.42),
+        center-up_axis*(radius*0.42),center-axis*(radius*0.42)});
+    }
+    ring(batch,camera,center,camera.right,camera.up,radius*(1.18+0.08*std::sin(animation*7.0)),0.10,target_color,16);
   } else {
     const int count = std::max(1,static_cast<int>(std::ceil((right-left)/0.75)));
     for (int i=0;i<count;++i) {
@@ -188,8 +274,25 @@ void ship_part(MeshBatch& batch,const Camera& camera,const ShipPose& pose,int pa
     }
   }
 }
-void player_ship(MeshBatch& batch,const Camera& camera,const ShipPose& pose,unsigned parts,int flash) {
+void exhaust(MeshBatch& batch,const Camera& camera,const ShipPose& pose,
+             double lateral,double z,double length,double animation,Color color) {
+  const Vec3 nozzle=pose.at(lateral,0.54,z);
+  const double pulse=0.88+0.12*std::sin(animation*43.0+lateral*12.0);
+  const Vec3 end=nozzle-pose.forward*(length*pulse);
+  const Vec3 x=pose.right*0.28,y=pose.up*0.20;
+  polygon(batch,camera,color,{nozzle-x,nozzle+x,end});
+  polygon(batch,camera,color,{nozzle-y,nozzle+y,end});
+  const Vec3 core=nozzle-pose.forward*(length*0.58);
+  polygon(batch,camera,{0.92F,0.99F,1.0F,1.0F},{nozzle-x*0.56,nozzle+x*0.56,core});
+  polygon(batch,camera,{0.92F,0.99F,1.0F,1.0F},{nozzle-y*0.55,nozzle+y*0.55,core});
+}
+void player_ship(MeshBatch& batch,const Camera& camera,const ShipPose& pose,unsigned parts,int flash,double animation,double speed,bool boosting) {
   const auto p=[&](double x,double y,double z) {return pose.at(x,y,z);};
+  const double plume=boosting ? 6.5 : 1.4+speed*0.003;
+  const Color plume_color=boosting ? Color{0.28F,1.0F,0.51F,1.0F} : cyan;
+  exhaust(batch,camera,pose,0.0,-1.5,plume,animation,plume_color);
+  if ((parts&(1U<<2U))!=0) { exhaust(batch,camera,pose,-0.87,-1.57,plume*1.1,animation,plume_color); }
+  if ((parts&(1U<<3U))!=0) { exhaust(batch,camera,pose,0.87,-1.57,plume*1.1,animation,plume_color); }
   // Structural fuselage, canopy, underside and visible engine exhaust. Frills are separate modules.
   for(int i=0;i<simulation::part_count;++i) {
     if ((parts&(1U<<static_cast<unsigned>(i)))!=0) { ship_part(batch,camera,pose,i); }
@@ -207,7 +310,7 @@ void player_ship(MeshBatch& batch,const Camera& camera,const ShipPose& pose,unsi
     p(0.25,0.65,-1.50),p(-0.25,0.65,-1.50)});
 }
 void other_vehicle(MeshBatch& batch,const Camera& camera,const ShipPose& pose,
-                   const simulation::VehicleSpec& spec) {
+                   const simulation::VehicleSpec& spec,double animation) {
   const auto p=[&](double x,double y,double z) {return pose.at(x,y,z);};
   const double half=static_cast<double>(spec.half_width_mm)/1000.0;
   const bool traffic=spec.kind==simulation::VehicleKind::traffic;
@@ -215,6 +318,7 @@ void other_vehicle(MeshBatch& batch,const Camera& camera,const ShipPose& pose,
   const Color top=traffic ? Color{0.99F,0.86F,0.42F,1.0F} : Color{1.0F,0.39F,0.35F,1.0F};
   const Color lamp=traffic ? Color{1.0F,0.93F,0.28F,1.0F} : Color{1.0F,0.15F,0.22F,1.0F};
   const double front=traffic?2.4:2.0,back=traffic?-2.5:-1.4;
+  exhaust(batch,camera,pose,0.0,back-0.1,traffic?2.0:3.4,animation,lamp);
   polygon(batch,camera,body,{p(-half,0.3,back),p(half,0.3,back),
     p(half,0.86,back),p(-half,0.86,back)});
   polygon(batch,camera,top,{p(-half,0.86,back),p(half,0.86,back),
@@ -233,6 +337,16 @@ void other_vehicle(MeshBatch& batch,const Camera& camera,const ShipPose& pose,
       p(half*0.70,1.24,front-0.5),p(-half*0.70,1.24,front-0.5)});
     polygon(batch,camera,top,{p(-half*0.70,0.86,back+0.4),p(half*0.70,0.86,back+0.4),
       p(half*0.70,1.24,back+0.4),p(-half*0.70,1.24,back+0.4)});
+    if (std::sin(animation*9.0)>0.0) {
+      spark(batch,camera,p(0.0,1.63,back+0.6),0.30,lamp);
+    }
+  } else {
+    // Moving red combat craft have visible swept wings and flashing targeting beacons.
+    for(const double sign:{-1.0,1.0}) {
+      polygon(batch,camera,body,{p(sign*half*0.65,0.70,0.7),p(sign*half*1.55,0.35,-1.15),
+        p(sign*half*0.85,0.55,-1.45)});
+      spark(batch,camera,p(sign*half*1.30,0.45,-1.15),0.20,lamp);
+    }
   }
 }
 
@@ -320,6 +434,7 @@ Display::Display() {
     SDL_Quit();
     throw error;
   }
+  fullscreen_=SDL_SetWindowFullscreen(window_,true);
   SDL_SetRenderVSync(renderer_,1);
   connect_gamepad();
 }
@@ -355,8 +470,12 @@ Controls Display::poll() {
       gamepad_ = nullptr;
       connect_gamepad();
     }
-    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
-        event.key.scancode == SDL_SCANCODE_R) { controls.restart = true; }
+    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
+      if (event.key.scancode==SDL_SCANCODE_R) { controls.restart=true; }
+      if (event.key.scancode==SDL_SCANCODE_F11 && SDL_SetWindowFullscreen(window_,!fullscreen_)) {
+        fullscreen_=!fullscreen_;
+      }
+    }
   }
   const bool* keys = SDL_GetKeyboardState(nullptr);
   const bool left = keys[SDL_SCANCODE_LEFT] || keys[SDL_SCANCODE_A];
@@ -391,6 +510,7 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
                    simulation::RenderPosition position) {
   const auto& active=course.route(position.route_id);
   const auto& track=active.track;
+  const double animation=static_cast<double>(state.tick)/simulation::tick_rate;
   const double distance_mm=position.distance_mm;
   const double lateral_mm=position.lateral_mm;
   int width{}, height{};
@@ -399,8 +519,8 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
   const double lateral = lateral_mm/1000.0;
   const double closure = std::clamp(frame.sweep_radians/3.141592653589793,0.0,1.0);
   const double camera_lateral = lateral;
-  const double camera_height = std::lerp(4.1,std::min(1.7,frame.width_m/10.0),closure);
-  const double camera_back = std::lerp(9.0,5.5,closure);
+  const double camera_height = std::lerp(3.6,std::min(2.0,frame.width_m/10.0),closure);
+  const double camera_back = std::lerp(7.6,5.8,closure);
   const Vec3 eye = frame.surface(camera_lateral,camera_height)-frame.forward*camera_back;
   const auto ahead = track.sample(distance_mm+std::lerp(18000.0,10000.0,closure));
   const Vec3 lookahead = ahead.surface(lateral*std::lerp(0.35,1.0,closure),0.5);
@@ -416,15 +536,33 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
   const Camera camera{eye,right,up,forward,static_cast<double>(width),
                       static_cast<double>(height),static_cast<double>(height)*0.90};
 
-  SDL_SetRenderDrawColor(renderer_,8,13,26,255);
+  const auto zone=palette(active.theme);
+  SDL_SetRenderDrawColor(renderer_,zone.sky_r,zone.sky_g,zone.sky_b,255);
   SDL_RenderClear(renderer_);
   const float w = static_cast<float>(width);
   const float h = static_cast<float>(height);
   for (int i=0;i<12;++i) {
-    const auto shade = static_cast<Uint8>(22+i*2);
-    SDL_SetRenderDrawColor(renderer_,12,shade,static_cast<Uint8>(shade+12),255);
+    SDL_SetRenderDrawColor(renderer_,static_cast<Uint8>(zone.sky_r+i),static_cast<Uint8>(zone.sky_g+8+i*2),static_cast<Uint8>(zone.sky_b+12+i*2),255);
     const SDL_FRect band{0.0F,h*0.45F+h*0.55F*static_cast<float>(i)/12.0F,w,h*0.55F/12.0F+1.0F};
     SDL_RenderFillRect(renderer_,&band);
+  }
+
+  // A distant industrial silhouette and animated slatted atmospheric lights give open sectors depth.
+  const double heading=std::atan2(frame.forward.x,frame.forward.z);
+  for(int i=0;i<30;++i) {
+    const double offset=std::fmod(static_cast<double>(i)*0.083-heading*0.23+8.0,1.0);
+    const float x=static_cast<float>(offset)*w;
+    const float tower_h=h*(0.025F+0.012F*static_cast<float>((i*13)%11));
+    const float tower_w=w*(0.012F+0.006F*static_cast<float>(i%3));
+    const SDL_FRect tower{x,h*0.53F-tower_h,tower_w,tower_h};
+    SDL_SetRenderDrawColor(renderer_,static_cast<Uint8>(zone.sky_r/2),static_cast<Uint8>(zone.sky_g/2),
+                           static_cast<Uint8>(zone.sky_b/2),255);
+    SDL_RenderFillRect(renderer_,&tower);
+    if(std::sin(animation*1.5+i)>0.3) {
+      const SDL_FRect lamp{x+tower_w*0.43F,tower.y+3.0F,3.0F,3.0F};
+      SDL_SetRenderDrawColor(renderer_,180,211,228,255);
+      SDL_RenderFillRect(renderer_,&lamp);
+    }
   }
 
   MeshBatch batch;
@@ -454,12 +592,13 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     const auto a=road.sample(static_cast<double>(start));
     const auto b=road.sample(static_cast<double>(end));
     const double half=a.width_m*0.5,half_b=b.width_m*0.5;
-    const Color edge_color=patch.route->offset_mm<0 ? orange : cyan;
-    strip_v(batch,camera,(start/spacing)%2==0 ? road_dark : road_light,a,b,-half,half,-half_b,half_b);
+    const auto patch_palette=palette(patch.route->theme);
+    const Color edge_color=patch.route->parent<0 ? patch_palette.accent : (patch.route->offset_mm<0 ? orange : cyan);
+    strip_v(batch,camera,(start/spacing)%2==0 ? patch_palette.dark : patch_palette.light,a,b,-half,half,-half_b,half_b);
     if (a.sweep_radians<3.0 && b.sweep_radians<3.0 &&
         (patch.route->parent<0 || start>=12000)) {
-      strip_v(batch,camera,side,a,b,-half-0.40,-half,-half_b-0.40,-half_b);
-      strip_v(batch,camera,side,a,b,half,half+0.40,half_b,half_b+0.40);
+      strip_v(batch,camera,patch_palette.structure,a,b,-half-0.40,-half,-half_b-0.40,-half_b);
+      strip_v(batch,camera,patch_palette.structure,a,b,half,half+0.40,half_b,half_b+0.40);
     }
     strip_v(batch,camera,edge_color,a,b,-half,-half+0.12,-half_b,-half_b+0.12,0.055);
     strip_v(batch,camera,edge_color,a,b,half-0.12,half,half_b-0.12,half_b,0.055);
@@ -469,23 +608,19 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     }
     if (a.sweep_radians>=0.6 && start%24000==0) {
       const auto rib = road.sample(static_cast<double>(std::min(start+350,end)));
-      strip_v(batch,camera,side,a,rib,-half,half,-rib.width_m*0.5,rib.width_m*0.5,0.05);
+      strip_v(batch,camera,patch_palette.structure,a,rib,-half,half,-rib.width_m*0.5,rib.width_m*0.5,0.05);
+      const auto lip=road.sample(static_cast<double>(std::min(start+680,end)));
+      strip_v(batch,camera,patch_palette.accent,rib,lip,-rib.width_m*0.5,rib.width_m*0.5,
+        -lip.width_m*0.5,lip.width_m*0.5,0.055);
     }
     // Industrial portals at 48 m intervals, drawn from the same banked frame.
     if (start%48000==0 && a.sweep_radians<0.6 && (patch.route->parent<0 || start>0)) {
       for (const double x : {-half,half}) {
-        polygon(batch,camera,side,{a.surface(x-0.28),a.surface(x+0.28),
+        polygon(batch,camera,patch_palette.structure,{a.surface(x-0.28),a.surface(x+0.28),
                                        a.surface(x+0.28,6.0),a.surface(x-0.28,6.0)});
       }
       polygon(batch,camera,edge_color,{a.surface(-half,5.7),a.surface(half,5.7),
                                      a.surface(half,6.0),a.surface(-half,6.0)});
-    }
-    int feature_index=0;
-    for (const auto& item : road.features()) {
-      const int id=patch.route->feature_offset+feature_index++;
-      if (!state.feature_destroyed(id) && item.distance_mm >= start && item.distance_mm < end) {
-        feature(batch,camera,road,item);
-      }
     }
     if (patch.route->fork() && road.length_mm()-start<=350000) {
       // Color-coded route guidance, with both lanes meeting their branch surface exactly.
@@ -506,6 +641,23 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     }
   }
 
+  struct FeatureDraw { const simulation::Route* route; const simulation::Feature* item; double depth; };
+  std::vector<FeatureDraw> visible_features;
+  for(const auto& route:course.routes()) {
+    int feature_index=0;
+    for(const auto& item:route.track.features()) {
+      const int id=route.feature_offset+feature_index++;
+      const int relative=route.start_mm+item.distance_mm-total;
+      if(state.feature_destroyed(id) || relative<-16000 || relative>420000) { continue; }
+      const auto f=route.track.sample(static_cast<double>(item.distance_mm));
+      visible_features.push_back({&route,&item,dot(f.center-camera.eye,camera.forward)});
+    }
+  }
+  std::stable_sort(visible_features.begin(),visible_features.end(),[](const FeatureDraw& a,const FeatureDraw& b) {
+    return a.depth>b.depth;
+  });
+  for(const auto& item:visible_features) { feature(batch,camera,item.route->track,*item.item,animation); }
+
   struct VehicleDraw { const simulation::VehicleSpec* spec; ShipPose pose; double depth; };
   std::vector<VehicleDraw> moving;
   for(const auto& route:course.routes()) {
@@ -514,8 +666,9 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
       if (actor.phase!=simulation::VehiclePhase::active) { continue; }
       const int relative=route.start_mm+actor.distance_mm-total;
       if (relative < -16000 || relative > 420000) { continue; }
-      const auto pose=ship_pose(route.track.sample(static_cast<double>(actor.distance_mm)),
+      auto pose=ship_pose(route.track.sample(static_cast<double>(actor.distance_mm)),
                                 static_cast<double>(actor.lateral_mm)/1000.0);
+      pose.origin=pose.origin+pose.up*(0.20+0.17*std::sin(animation*5.0+static_cast<double>(i)));
       moving.push_back({&route.vehicles[i],pose,dot(pose.origin-camera.eye,camera.forward)});
       if (&route==&active && actor.warning_ticks>0) {
         const double aim_x=static_cast<double>(actor.aim_lateral_mm)/1000.0;
@@ -532,7 +685,7 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
   std::stable_sort(moving.begin(),moving.end(),[](const VehicleDraw& a,const VehicleDraw& b) {
     return a.depth>b.depth;
   });
-  for(const auto& vehicle:moving) { other_vehicle(batch,camera,vehicle.pose,*vehicle.spec); }
+  for(const auto& vehicle:moving) { other_vehicle(batch,camera,vehicle.pose,*vehicle.spec,animation); }
 
   if (state.beam_ticks>0 && state.route_id==position.route_id &&
       static_cast<double>(state.beam_end_mm)>distance_mm+1800.0) {
@@ -543,7 +696,10 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     for (int start=beam_start;start<state.beam_end_mm;start+=4000) {
       const auto a=track.sample(static_cast<double>(start));
       const auto b=track.sample(static_cast<double>(std::min(start+4000,state.beam_end_mm)));
-      strip(batch,camera,beam_color,a,b,beam_x-0.075,beam_x+0.075,0.75);
+      strip(batch,camera,beam_color,a,b,beam_x-0.23,beam_x+0.23,0.75);
+      polygon(batch,camera,beam_color,{a.surface(beam_x,0.52),a.surface(beam_x,1.02),
+        b.surface(beam_x,1.02),b.surface(beam_x,0.52)});
+      strip(batch,camera,{0.96F,1.0F,1.0F,1.0F},a,b,beam_x-0.065,beam_x+0.065,0.82);
     }
     if (state.beam_hit) {
       const auto impact=track.sample(static_cast<double>(state.beam_end_mm));
@@ -569,9 +725,35 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
     pose.up=u*std::cos(age*9.0)-r*std::sin(age*9.0);
     ship_part(batch,camera,pose,i);
   }
-  player_ship(batch,camera,ship_pose(frame,lateral),state.parts,state.damage_flash);
+  for(const auto& effect:state.effects) { draw_effect(batch,camera,course,state,effect); }
+  auto pose=ship_pose(frame,lateral);
+  pose.origin=pose.origin+pose.up*(0.18+0.13*std::sin(animation*8.0));
+  const double roll=-static_cast<double>(state.lateral_velocity)*0.0016;
+  const Vec3 base_right=pose.right,base_up=pose.up;
+  pose.right=(base_right*std::cos(roll)+base_up*std::sin(roll))*1.12;
+  pose.up=base_up*std::cos(roll)-base_right*std::sin(roll);
+  pose.forward=pose.forward*1.10;
+  player_ship(batch,camera,pose,state.parts,state.damage_flash,animation,
+              static_cast<double>(state.speed_mm_per_tick),state.boost_ticks>0);
+  if(state.beam_ticks>0) {
+    const Vec3 muzzle=pose.at(0.0,0.75,2.2);
+    ring(batch,camera,muzzle,camera.right,camera.up,0.75,0.24,cyan,12);
+    spark(batch,camera,muzzle,0.42,{0.96F,1.0F,1.0F,1.0F});
+  }
 
   batch.draw(renderer_);
+  if(state.boost_ticks>0) {
+    SDL_SetRenderDrawColor(renderer_,104,245,169,255);
+    for(int i=0;i<18;++i) {
+      const double p=std::fmod(animation*2.2+static_cast<double>(i)/18.0,1.0);
+      const double angle=static_cast<double>(i)*2.399963;
+      const float dx=static_cast<float>(std::cos(angle))*w*0.60F;
+      const float dy=static_cast<float>(std::sin(angle))*h*0.60F;
+      const float f=static_cast<float>(p);
+      SDL_RenderLine(renderer_,w*0.5F+dx*f,h*0.47F+dy*f,
+                     w*0.5F+dx*(f+0.10F),h*0.47F+dy*(f+0.10F));
+    }
+  }
   SDL_SetRenderDrawColor(renderer_,225,243,250,255);
   SDL_SetRenderScale(renderer_,2.0F,2.0F);
   std::array<char,128> line{};
@@ -638,7 +820,7 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
   SDL_SetRenderDrawColor(renderer_,225,243,250,255);
   SDL_RenderDebugText(renderer_,12.0F,h*0.5F-16.0F,gamepad_
     ? "STICK STEER | RT / SOUTH FIRE | LT BRAKE | START RESTART"
-    : "A/D STEER | J / CTRL FIRE | SPACE BRAKE | R RESTART | ESC QUIT");
+    : "A/D STEER | J FIRE | SPACE BRAKE | R RESTART | F11 WINDOW | ESC QUIT");
   SDL_SetRenderScale(renderer_,1.0F,1.0F);
   SDL_RenderPresent(renderer_);
 }
