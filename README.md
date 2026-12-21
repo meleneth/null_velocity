@@ -184,3 +184,35 @@ that capability for new projects. Native builds require Vulkan 1.2 headers,
 loader and glslangValidator; shaders compile offline from the pinned Parallax
 source, and the Debian runtime package installs the SPIR-V files.
 `feral build`, `feral test` and `feral run` then work with the desktop profile.
+
+## Active racing line and tube grip
+
+The craft no longer automatically tracks a fixed lateral coordinate in bends.
+Curvature produces speed-squared outward slip, projected along the banked
+surface (including climb/grade curvature), with slower cornering and banking
+reducing that slip. Countersteering preserves speed; open-track edge scrapes
+retain their existing speed penalty. All handling calculations are integer,
+and the grip state participates in deterministic replay fingerprints.
+
+Fully enclosed geometry still wraps for collision and rendering queries.
+Driving around its entire circumference, however, requires adhesion:
+- Straight tube engagement: 1100 mm/tick (475.2 km/h); normal maximum is
+  1050 and boost maximum is 1500.
+- An outside wall reduces the threshold (up to 250 mm/tick); the inside
+  wall raises it (up to 500 mm/tick). A tight inner bend can reject even
+  a fully boosted craft.
+- Grip releases 40 mm/tick below the local threshold to avoid flicker.
+  Braking and collisions can drop the craft out of grip; above the lower
+  half it slides back down without snapping to the floor or wrapping.
+- The HUD reports grip status in enclosed sectors.
+
+Tune directly at launch, without a rebuild, for example:
+
+```sh
+./build/desktop/debug/null_velocity --handling --tube-grip-speed 1100 --tube-corner-bias 500
+```
+
+Additional options: `--tube-grip-hysteresis 40` and
+`--tube-recovery-speed 160`. Values are mm per 120 Hz tick. See `--help`.
+The defaults live in `simulation::TubeGripTuning`; custom deterministic
+replays must use the same tuning as the original run.

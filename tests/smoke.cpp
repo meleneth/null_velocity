@@ -2,6 +2,7 @@
 #include "null_velocity/presentation.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <array>
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
@@ -128,27 +129,61 @@ TEST_CASE("enclosed sections close exactly and expose continuous surface frames"
   REQUIRE(std::abs(track.sample(300000.0).center.y)>1.0);
 }
 
-TEST_CASE("continuous steering wraps around the closed conduit") {
+TEST_CASE("only sufficient speed allows continuous steering around the conduit") {
   const std::array segments{SegmentSpec{10000,0,0,0,360},
-                            SegmentSpec{100000,0,0,0,360},
+                            SegmentSpec{300000,0,0,0,360},
                             SegmentSpec{30000,0,0,0,0}};
-  const Track track(16000,segments,{});
-  Race race(track);
-  bool wrapped = false;
-  for(int i=0;i<1500 && race.state().phase==Phase::racing;++i) {
-    const auto previous = race.state();
-    race.step({steering_max,false});
-    const auto& current = race.state();
+  const Track slow_track(16000,segments,{});
+  Race slow(slow_track);
+  for(int i=0;i<250;++i) { slow.step({steering_max,false}); }
+  REQUIRE(slow_track.enclosed(slow.state().distance_mm));
+  REQUIRE_FALSE(slow.state().tube_grip);
+  REQUIRE(slow.state().lateral_mm==4000);
+  REQUIRE(slow.state().speed_mm_per_tick==1050);
+
+  const std::array features{Feature{FeatureKind::boost,20000,0,1500}};
+  const Track fast_track(16000,segments,features);
+  Race fast(fast_track);
+  bool wrapped=false;
+  for(int i=0;i<250 && !wrapped;++i) {
+    const auto previous=fast.state();
+    fast.step({previous.tube_grip ? steering_max : 0,false});
+    const auto& current=fast.state();
     if(previous.lateral_mm>7000 && current.lateral_mm<-7000) {
-      REQUIRE(track.enclosed(current.distance_mm));
-      REQUIRE(track.lateral_delta(previous.lateral_mm,current.lateral_mm,current.distance_mm)==current.lateral_velocity);
+      REQUIRE(current.tube_grip);
+      REQUIRE(fast_track.lateral_delta(previous.lateral_mm,current.lateral_mm,current.distance_mm)==current.lateral_velocity);
       REQUIRE(current.lateral_velocity>0);
-      wrapped = true;
+      wrapped=true;
     }
   }
   REQUIRE(wrapped);
-  REQUIRE(race.state().phase==Phase::finished);
-  REQUIRE(std::abs(race.state().lateral_mm)<=7550);
+  REQUIRE(fast.state().boosts==1);
+  while(fast.state().tube_grip) { fast.step({0,true}); }
+  REQUIRE(std::abs(fast.state().lateral_mm)>4000);
+  for(int i=0;i<50;++i) {
+    const int old=fast.state().lateral_mm;
+    fast.step({old>0 ? steering_max : -steering_max,true});
+    REQUIRE_FALSE(fast.state().tube_grip);
+    REQUIRE(std::abs(fast.state().lateral_mm-old)<=230);
+  }
+  REQUIRE(std::abs(fast.state().lateral_mm)<=4000);
+}
+
+TEST_CASE("colliding while boosted immediately breaks tube grip") {
+  const std::array segments{SegmentSpec{10000,0,0,0,360},SegmentSpec{300000,0,0,0,360}};
+  const std::array features{Feature{FeatureKind::boost,20000,0,1500},
+                            Feature{FeatureKind::barrier,140000,0,8000}};
+  const Track track(16000,segments,features);
+  Race race(track);
+  bool gripped=false;
+  for(int i=0;i<400 && race.state().impacts==0;++i) {
+    race.step({race.state().tube_grip ? steering_max : 0,false});
+    gripped=gripped || race.state().tube_grip;
+  }
+  REQUIRE(gripped);
+  REQUIRE(race.state().impacts==1);
+  REQUIRE_FALSE(race.state().tube_grip);
+  REQUIRE(race.state().speed_mm_per_tick<600);
 }
 
 TEST_CASE("fork child entrances exactly partition the parent exit") {
@@ -416,4 +451,92 @@ TEST_CASE("handling lab is a short authored course with a repeatable replay") {
   const auto result=replay(course,input);
   REQUIRE(result.phase!=Phase::racing);
   REQUIRE(fingerprint(result)==fingerprint(replay(course,input)));
+}
+
+TEST_CASE("neutral steering drifts outward on curves but not on flat straights") {
+  const std::array straight{SegmentSpec{300000,0,0}};
+  const std::array right{SegmentSpec{300000,45,0}};
+  const std::array left{SegmentSpec{300000,-45,0}};
+  const Track flat(48000,straight,{}), right_track(48000,right,{}), left_track(48000,left,{});
+  Race centered(flat), outside_right(right_track), outside_left(left_track), counter(right_track);
+  for(int i=0;i<180;++i) {
+    centered.step({});
+    outside_right.step({});
+    outside_left.step({});
+    counter.step({steering_max/4,false});
+  }
+  REQUIRE(centered.state().lateral_mm==0);
+  REQUIRE(outside_right.state().lateral_mm< -4000);
+  REQUIRE(outside_left.state().lateral_mm== -outside_right.state().lateral_mm);
+  REQUIRE(std::abs(counter.state().lateral_mm)<-outside_right.state().lateral_mm);
+  REQUIRE(right_track.lateral_drift(100000,0,1050)<right_track.lateral_drift(100000,0,400));
+  REQUIRE(right_track.lateral_drift(100000,0,1500)<right_track.lateral_drift(100000,0,1050));
+}
+
+TEST_CASE("braking reduces corner drift and the pilot can recover from the shoulder") {
+  const std::array segments{SegmentSpec{500000,100,0}};
+  const Track track(24000,segments,{});
+  Race uncorrected(track), controlled(track);
+  for(int i=0;i<260;++i) {
+    uncorrected.step({});
+    const auto& state=controlled.state();
+    // Correct only as needed, with analog steering; this is a test pilot,
+    // not assistance applied by the simulation.
+    const int slip=track.lateral_drift(state.distance_mm,state.lateral_mm,state.speed_mm_per_tick);
+    const int authority=std::clamp(230-state.speed_mm_per_tick/14,120,210);
+    controlled.step({std::clamp((-slip-state.lateral_mm/50)*steering_max/authority,-steering_max,steering_max),false});
+  }
+  REQUIRE(uncorrected.state().lateral_mm< -8000);
+  REQUIRE(controlled.state().speed_mm_per_tick==1050);
+  REQUIRE(uncorrected.state().speed_mm_per_tick<controlled.state().speed_mm_per_tick);
+  REQUIRE(std::abs(controlled.state().lateral_mm)<500);
+  const int before=uncorrected.state().lateral_mm;
+  for(int i=0;i<45;++i) { uncorrected.step({steering_max,true}); }
+  REQUIRE(uncorrected.state().lateral_mm>before+1000);
+}
+
+TEST_CASE("banking and tube orientation change the local drift without breaking the seam") {
+  const std::array level{SegmentSpec{300000,45,0}};
+  const std::array banked{SegmentSpec{300000,45,-35}};
+  const Track flat(24000,level,{}), bank(24000,banked,{});
+  REQUIRE(std::abs(bank.lateral_drift(250000,0,1050))<std::abs(flat.lateral_drift(250000,0,1050)));
+  const std::array tube{SegmentSpec{10000,0,0,0,360},SegmentSpec{300000,45,0,0,360}};
+  const Track conduit(24000,tube,{});
+  REQUIRE(conduit.lateral_drift(100000,0,1050)<0);
+  REQUIRE(conduit.lateral_drift(100000,12000,1050)>0);
+  REQUIRE(conduit.lateral_drift(100000,-12000,1050)==conduit.lateral_drift(100000,12000,1050));
+}
+
+TEST_CASE("tube grip favors the outside of bends and can be tuned") {
+  const std::array segments{SegmentSpec{10000,0,0,0,360},
+                            SegmentSpec{200000,45,0,0,360}};
+  const Track track(24000,segments,{});
+  REQUIRE(track.tube_grip_speed(100000,-6000)<1050);
+  REQUIRE(track.tube_grip_speed(100000,0)==1100);
+  REQUIRE(track.tube_grip_speed(100000,6000)>1500);
+  TubeGripTuning loose{800,0,30,140};
+  REQUIRE(track.tube_grip_speed(100000,6000,loose)==800);
+  REQUIRE_THROWS_AS(Race(track,{},TubeGripTuning{0}),std::invalid_argument);
+  std::vector<Input> inputs(170,{steering_max,false});
+  REQUIRE(replay(track,inputs,{},loose)==replay(track,inputs,{},loose));
+}
+
+TEST_CASE("a boosted pilot loses inner-wall adhesion but keeps outer-wall adhesion") {
+  const std::array segments{SegmentSpec{10000,0,0,0,360},
+                            SegmentSpec{100000,0,0,0,360},
+                            SegmentSpec{200000,45,0,0,360}};
+  const std::array features{Feature{FeatureKind::boost,20000,0,1500}};
+  const Track track(24000,segments,features);
+  Race inner(track), outer(track);
+  for(int i=0;i<400 && inner.state().distance_mm<113000;++i) {
+    const int steering=inner.state().tube_grip ? steering_max : 0;
+    inner.step({steering,false});
+    outer.step({-steering,false});
+  }
+  REQUIRE(inner.state().speed_mm_per_tick==1500);
+  REQUIRE(outer.state().speed_mm_per_tick==1500);
+  REQUIRE(inner.state().lateral_mm>3000);
+  REQUIRE(outer.state().lateral_mm< -3000);
+  REQUIRE_FALSE(inner.state().tube_grip);
+  REQUIRE(outer.state().tube_grip);
 }

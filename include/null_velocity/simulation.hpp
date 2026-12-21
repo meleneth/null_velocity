@@ -43,6 +43,14 @@ struct Feature {
 
 struct TrackOrigin { Vec3 center{}; double heading{}; };
 
+// Speeds are millimeters per 120 Hz tick. Normal maximum is 1050, boost 1500.
+struct TubeGripTuning {
+  int engage_speed{1100};
+  int corner_bias{500}; // full-strength inner-wall penalty; outside assistance is bounded
+  int hysteresis{40};
+  int recovery_velocity{160}; // downhill slide when no longer attached
+};
+
 // Immutable geometry. Distances are in millimeters, world coordinates in meters.
 class Track {
 public:
@@ -50,6 +58,9 @@ public:
         std::span<const Feature> features, TrackOrigin origin = {});
   [[nodiscard]] Frame sample(double distance_mm) const;
   [[nodiscard]] bool enclosed(int distance_mm) const;
+  // Uncorrected lateral slip from local curvature, banking and speed (mm/tick).
+  [[nodiscard]] int lateral_drift(int distance_mm, int lateral_mm, int speed_mm_per_tick) const;
+  [[nodiscard]] int tube_grip_speed(int distance_mm,int lateral_mm,TubeGripTuning tuning = {}) const;
   [[nodiscard]] int wrap_lateral(int lateral_mm,int distance_mm=0) const;
   [[nodiscard]] int lateral_delta(int from_mm, int to_mm, int distance_mm) const;
   [[nodiscard]] int length_mm() const { return length_mm_; }
@@ -62,8 +73,8 @@ private:
     SegmentSpec spec;
     int start_mm;
     Vec3 origin;
-    double heading, initial_bank, initial_pitch;
-    int initial_sweep, initial_width;
+    double heading;
+    int initial_bank, initial_pitch, initial_sweep, initial_width;
   };
   [[nodiscard]] const Segment& locate(double distance_mm) const;
   int width_mm_, length_mm_{};
@@ -155,6 +166,7 @@ struct State {
   int route_id{}, total_distance_mm{};
   int speed_mm_per_tick{250};
   int boost_ticks{};
+  bool tube_grip{};
   int boosts{}, impacts{};
   int countdown_ticks{}, remaining_ticks{}, elapsed_ticks{};
   int checkpoints{}, checkpoint_flash{}, extension_ticks{}, damage_taken{};
@@ -178,8 +190,8 @@ struct State {
 
 class Race {
 public:
-  explicit Race(const Track& track, RunRules rules = {});
-  explicit Race(const Course& course, RunRules rules = {});
+  explicit Race(const Track& track, RunRules rules = {}, TubeGripTuning tube = {});
+  explicit Race(const Course& course, RunRules rules = {}, TubeGripTuning tube = {});
   void step(Input input);
   [[nodiscard]] const State& state() const { return state_; }
   void reset();
@@ -188,6 +200,7 @@ private:
   const Course* course_{};
   [[nodiscard]] const Track& active_track() const;
   void traverse(int travel_mm, int lateral_mm);
+  void refresh_tube_grip();
   [[nodiscard]] int feature_offset() const;
   void fire_pulse();
   void mark_destroyed(int feature_id);
@@ -196,6 +209,7 @@ private:
   void damage(int amount,int piercing);
   void emit(EffectKind kind,int distance_mm,int lateral_mm,int end_mm=0);
   RunRules rules_;
+  TubeGripTuning tube_;
   State state_;
 };
 
@@ -209,8 +223,8 @@ PulseContact pulse_contact(const Route& route,const State& state);
 
 // Stable field-wise FNV-1a fingerprint; no padding or floating point.
 std::uint64_t fingerprint(const State& state);
-State replay(const Track& track, std::span<const Input> inputs, RunRules rules = {});
-State replay(const Course& course, std::span<const Input> inputs, RunRules rules = {});
+State replay(const Track& track, std::span<const Input> inputs, RunRules rules = {}, TubeGripTuning tube = {});
+State replay(const Course& course, std::span<const Input> inputs, RunRules rules = {}, TubeGripTuning tube = {});
 struct RenderPosition { int route_id{}; double distance_mm{}, lateral_mm{}; };
 RenderPosition interpolate(const Course& course, const State& previous,
                            const State& current, double alpha);

@@ -13,6 +13,23 @@ constexpr double radians = std::numbers::pi / 180.0;
 constexpr int normal_limit = 1050;
 constexpr int boosted_limit = 1500;
 constexpr int vehicle_half_width = 450;
+constexpr int drift_response_ticks = 28;
+constexpr int gravity_slip = 20;
+
+// Integer sine (Bhaskara approximation), scaled by 1000. Keep the
+// authoritative handling path independent of platform floating-point math.
+int sine_milli(int degrees) {
+  int angle=degrees%360;
+  if(angle<0) { angle+=360; }
+  const int sign=angle>180 ? -1 : 1;
+  if(angle>180) { angle-=180; }
+  const int product=angle*(180-angle);
+  return sign*4000*product/(40500-product);
+}
+int steering_authority(int speed) {
+  return std::clamp(230-speed/14,120,210);
+}
+
 
 // Integrals of unit-speed yaw/pitch interpolation. The sinc form stays stable
 // when either angular velocity, or their sum/difference, approaches zero.
@@ -67,12 +84,14 @@ Track::Track(int width_mm, std::span<const SegmentSpec> segments,
     throw std::invalid_argument("invalid track width or empty track");
   }
   Vec3 origin = anchor.center;
-  double heading = anchor.heading, bank = 0.0, pitch = 0.0;
+  double heading = anchor.heading;
+  int bank=0, pitch_degrees=0;
   int sweep = 0, current_width=width_mm;
   for (const auto& spec : segments) {
     const double turn = static_cast<double>(spec.turn_degrees) * radians;
     const int next_width=spec.width_mm==0 ? current_width : spec.width_mm;
     const double next_pitch = static_cast<double>(spec.pitch_degrees)*radians;
+    const double pitch=static_cast<double>(pitch_degrees)*radians;
     const double climb = next_pitch-pitch;
     if (spec.length_mm < 10000 || spec.length_mm > 500000 ||
         spec.turn_degrees < -120 || spec.turn_degrees > 120 ||
@@ -85,14 +104,14 @@ Track::Track(int width_mm, std::span<const SegmentSpec> segments,
         length_mm_ > 100000000 - spec.length_mm) {
       throw std::invalid_argument("invalid track segment");
     }
-    segments_.push_back({spec, length_mm_, origin, heading, bank, pitch, sweep,current_width});
+    segments_.push_back({spec, length_mm_, origin, heading, bank, pitch_degrees, sweep,current_width});
     current_width=next_width;
     origin = advance(origin, heading, turn, pitch, climb,
                      static_cast<double>(spec.length_mm)/1000.0, 1.0);
-    pitch = next_pitch;
+    pitch_degrees = spec.pitch_degrees;
     sweep = spec.sweep_degrees;
     heading += turn;
-    bank = static_cast<double>(spec.bank_degrees) * radians;
+    bank = spec.bank_degrees;
     length_mm_ += spec.length_mm;
   }
   if (features_.size()>static_cast<std::size_t>(max_features)) { throw std::invalid_argument("too many features"); }
@@ -147,6 +166,52 @@ int Track::lateral_delta(int from_mm, int to_mm, int distance_mm) const {
   return enclosed(distance_mm) ? wrap_lateral(delta,distance_mm) : delta;
 }
 
+int Track::lateral_drift(int distance_mm,int lateral_mm,int speed_mm_per_tick) const {
+  const int distance=std::clamp(distance_mm,0,length_mm_);
+  const auto& segment=locate(static_cast<double>(distance));
+  const auto& spec=segment.spec;
+  const int offset=distance-segment.start_mm;
+  const auto interpolate=[&](int from,int to) {
+    return from+static_cast<int>(static_cast<std::int64_t>(to-from)*offset/spec.length_mm);
+  };
+  const int bank=interpolate(segment.initial_bank,spec.bank_degrees);
+  const int sweep=interpolate(segment.initial_sweep,spec.sweep_degrees);
+  const int half=half_width_mm(distance);
+  // Local tangent rotates around the cross-section: the same turn pushes
+  // differently on the floor, walls or roof of a closed conduit.
+  const int angle=bank+std::clamp(lateral_mm,-half,half)*sweep/(2*half);
+  const int tangent_horizontal=sine_milli(angle+90);
+  const int tangent_vertical=sine_milli(angle);
+  const int pitch_change=spec.pitch_degrees-segment.initial_pitch;
+  const int curvature=spec.turn_degrees*tangent_horizontal+pitch_change*tangent_vertical;
+  const int speed=std::clamp(speed_mm_per_tick,0,boosted_limit);
+  // Approximate centrifugal acceleration (v^2 * radians per mm), then turn
+  // it into a bounded equilibrium slip velocity. Gravity also acts downhill.
+  // 31416 / 1800000 approximates radians per degree, tangent is scaled by 1000.
+  const auto numerator=static_cast<std::int64_t>(curvature)*speed*speed*31416*drift_response_ticks;
+  const auto denominator=static_cast<std::int64_t>(spec.length_mm)*1800000*1000;
+  const int slip=static_cast<int>(-numerator/denominator)-gravity_slip*tangent_vertical/1000;
+  // Extreme boosted bends still leave enough steering authority to escape
+  // the wall. The pilot must countersteer rather than fight an unwinnable rail.
+  const int max_slip=steering_authority(boosted_limit)*4/5;
+  return std::clamp(slip,-max_slip,max_slip);
+}
+
+int Track::tube_grip_speed(int distance_mm,int lateral_mm,TubeGripTuning tuning) const {
+  const int distance=std::clamp(distance_mm,0,length_mm_);
+  const auto& segment=locate(static_cast<double>(distance));
+  const int half=half_width_mm(distance);
+  // A right turn unloads the right/inner wall and loads the left/outer wall.
+  // A 45-degree bend over 200 m sets the reference strength.
+  const int angle=std::clamp(lateral_mm,-half,half)*180/half;
+  const auto numerator=static_cast<std::int64_t>(segment.spec.turn_degrees)*
+    sine_milli(angle)*200000*std::clamp(tuning.corner_bias,0,1000);
+  const auto denominator=static_cast<std::int64_t>(segment.spec.length_mm)*45*1000;
+  const int corner_bias=std::clamp(tuning.corner_bias,0,1000);
+  const int bias=std::clamp(static_cast<int>(numerator/denominator),-corner_bias/2,corner_bias);
+  return std::max(100,std::clamp(tuning.engage_speed,100,2000)+bias);
+}
+
 Frame Track::sample(double distance_mm) const {
   const double distance = std::clamp(distance_mm, 0.0, static_cast<double>(length_mm_));
   const auto& segment = locate(distance);
@@ -154,10 +219,11 @@ Frame Track::sample(double distance_mm) const {
                    static_cast<double>(segment.spec.length_mm);
   const double turn = static_cast<double>(segment.spec.turn_degrees) * radians;
   const double heading = segment.heading + turn * t;
-  const double bank = std::lerp(segment.initial_bank,
+  const double bank = std::lerp(static_cast<double>(segment.initial_bank)*radians,
       static_cast<double>(segment.spec.bank_degrees) * radians, t);
-  const double climb = static_cast<double>(segment.spec.pitch_degrees)*radians-segment.initial_pitch;
-  const double pitch = segment.initial_pitch+climb*t;
+  const double initial_pitch=static_cast<double>(segment.initial_pitch)*radians;
+  const double climb = static_cast<double>(segment.spec.pitch_degrees)*radians-initial_pitch;
+  const double pitch = initial_pitch+climb*t;
   const double sweep = std::lerp(static_cast<double>(segment.initial_sweep),
                                  static_cast<double>(segment.spec.sweep_degrees), t)*radians;
   const Vec3 forward{std::sin(heading)*std::cos(pitch), std::sin(pitch),
@@ -165,7 +231,7 @@ Frame Track::sample(double distance_mm) const {
   const Vec3 flat_right{std::cos(heading), 0.0, -std::sin(heading)};
   const Vec3 vertical{-std::sin(heading)*std::sin(pitch),std::cos(pitch),
                       -std::cos(heading)*std::sin(pitch)};
-  return {advance(segment.origin, segment.heading, turn, segment.initial_pitch, climb,
+  return {advance(segment.origin, segment.heading, turn, initial_pitch, climb,
                   static_cast<double>(segment.spec.length_mm)/1000.0, t),
           forward, flat_right * std::cos(bank) + vertical * std::sin(bank),
           vertical * std::cos(bank) - flat_right * std::sin(bank),
@@ -280,21 +346,25 @@ Course make_handling_course() {
   return Course(generated::handling::routes);
 }
 namespace {
-void validate_rules(RunRules rules) {
+void validate_rules(RunRules rules,TubeGripTuning tube) {
   if (rules.countdown_ticks<0 || rules.countdown_ticks>10*tick_rate ||
       rules.initial_ticks<0 || rules.max_ticks<rules.initial_ticks ||
       rules.max_ticks>120*tick_rate ||
       (rules.initial_ticks==0 && rules.max_ticks!=0)) {
     throw std::invalid_argument("invalid run rules");
   }
+  if(tube.engage_speed<100 || tube.engage_speed>2000 || tube.corner_bias<0 || tube.corner_bias>1000 ||
+     tube.hysteresis<0 || tube.hysteresis>100 || tube.recovery_velocity<40 || tube.recovery_velocity>230) {
+    throw std::invalid_argument("invalid tube handling tuning");
+  }
 }
 }
-Race::Race(const Track& track, RunRules rules) : track_(&track), rules_(rules) {
-  validate_rules(rules_);
+Race::Race(const Track& track, RunRules rules,TubeGripTuning tube) : track_(&track), rules_(rules), tube_(tube) {
+  validate_rules(rules_,tube_);
   reset();
 }
-Race::Race(const Course& course, RunRules rules) : course_(&course), rules_(rules) {
-  validate_rules(rules_);
+Race::Race(const Course& course, RunRules rules,TubeGripTuning tube) : course_(&course), rules_(rules), tube_(tube) {
+  validate_rules(rules_,tube_);
   reset();
 }
 void Race::reset() {
@@ -510,6 +580,14 @@ void Race::fire_pulse() {
   s.score+=points*s.combo;
 }
 
+void Race::refresh_tube_grip() {
+  auto& s=state_;
+  const auto& track=active_track();
+  if(!track.enclosed(s.distance_mm)) { s.tube_grip=false; return; }
+  const int threshold=track.tube_grip_speed(s.distance_mm,s.lateral_mm,tube_);
+  s.tube_grip=s.speed_mm_per_tick>=threshold-(s.tube_grip ? tube_.hysteresis : 0);
+}
+
 void Race::step(Input input) {
   auto& s = state_;
   if (s.phase==Phase::countdown) {
@@ -543,9 +621,19 @@ void Race::step(Input input) {
   if (s.boost_ticks > 0) { --s.boost_ticks; }
 
   // Slower craft can change lanes more sharply; high speed carries inertia.
-  const int steering_limit=std::clamp(230-s.speed_mm_per_tick/14,120,210);
+  const int steering_limit=steering_authority(s.speed_mm_per_tick);
   const int response=std::clamp(20-s.speed_mm_per_tick/95,5,18);
-  const int desired=std::clamp(input.steering,-steering_max,steering_max)*steering_limit/steering_max;
+  const int commanded=std::clamp(input.steering,-steering_max,steering_max)*steering_limit/steering_max;
+  const int drift=active_track().lateral_drift(s.distance_mm,s.lateral_mm,s.speed_mm_per_tick);
+  refresh_tube_grip();
+  int desired=std::clamp(commanded+drift,-230,230);
+  // At insufficient adhesion the usable driving surface is the lower 180
+  // degrees. A craft already higher slides down smoothly, even against input.
+  if(active_track().enclosed(s.distance_mm) && !s.tube_grip) {
+    const int floor_edge=active_track().half_width_mm(s.distance_mm)/2;
+    if(s.lateral_mm>floor_edge) { desired=std::min(desired,-tube_.recovery_velocity); }
+    if(s.lateral_mm< -floor_edge) { desired=std::max(desired,tube_.recovery_velocity); }
+  }
   s.lateral_velocity+=std::clamp(desired-s.lateral_velocity,-response,response);
   const int travel = s.speed_mm_per_tick;
   const int lateral = s.lateral_velocity;
@@ -560,6 +648,7 @@ void Race::step(Input input) {
       const auto& child=course_->route(next);
       s.route_id=next;
       s.distance_mm=0;
+      s.tube_grip=false;
       s.beam_ticks=0;
       const int edge=child.track.half_width_mm(0)-vehicle_half_width;
       s.lateral_mm=std::clamp(s.lateral_mm-child.offset_mm,-edge,edge);
@@ -588,10 +677,24 @@ void Race::traverse(int travel_mm,int lateral_mm) {
   const int edge=track.half_width_mm(s.distance_mm)-vehicle_half_width;
   s.total_distance_mm+=s.distance_mm-old_distance;
   const bool closed=track.enclosed(s.distance_mm);
-  s.lateral_mm=closed ? track.wrap_lateral(proposed,s.distance_mm) : std::clamp(proposed,-edge,edge);
-  if (!closed && s.lateral_mm!=proposed) {
-    s.lateral_velocity=0;
-    s.speed_mm_per_tick=std::max(100,s.speed_mm_per_tick-20);
+  refresh_tube_grip();
+  if(closed && s.tube_grip) {
+    s.lateral_mm=track.wrap_lateral(proposed,s.distance_mm);
+  } else if(closed) {
+    const int half=track.half_width_mm(s.distance_mm);
+    const int floor_edge=half/2;
+    // Preserve the existing wall position when grip fails, but do not allow
+    // climbing any higher until grip returns. There is no imaginary collision.
+    const int lower=-std::clamp(std::max(floor_edge,-old_lateral),floor_edge,half);
+    const int upper=std::clamp(std::max(floor_edge,old_lateral),floor_edge,half-1);
+    s.lateral_mm=std::clamp(proposed,lower,upper);
+    if(s.lateral_mm!=proposed) { s.lateral_velocity=0; }
+  } else {
+    s.lateral_mm=std::clamp(proposed,-edge,edge);
+    if(s.lateral_mm!=proposed) {
+      s.lateral_velocity=0;
+      s.speed_mm_per_tick=std::max(100,s.speed_mm_per_tick-20);
+    }
   }
   if (s.timed && course_) {
     for (const auto& gate:course_->route(s.route_id).checkpoints) {
@@ -631,10 +734,12 @@ void Race::traverse(int travel_mm,int lateral_mm) {
       s.speed_mm_per_tick=std::max(100,s.speed_mm_per_tick/3);
       s.boost_ticks=0;
       damage(18,6);
+      refresh_tube_grip();
       if (s.phase==Phase::wrecked) { return; }
     }
   }
   collide_vehicles(old_distance,old_lateral);
+  refresh_tube_grip();
 }
 
 
@@ -657,6 +762,7 @@ std::uint64_t fingerprint(const State& s) {
   add(static_cast<std::uint64_t>(s.lateral_velocity));
   add(static_cast<std::uint64_t>(s.speed_mm_per_tick));
   add(static_cast<std::uint64_t>(s.boost_ticks));
+  add(static_cast<std::uint64_t>(s.tube_grip));
   add(static_cast<std::uint64_t>(s.boosts));
   add(static_cast<std::uint64_t>(s.impacts));
   add(static_cast<std::uint64_t>(s.phase));
@@ -694,13 +800,13 @@ std::uint64_t fingerprint(const State& s) {
   }
   return hash;
 }
-State replay(const Track& track, std::span<const Input> inputs, RunRules rules) {
-  Race race(track,rules);
+State replay(const Track& track, std::span<const Input> inputs, RunRules rules,TubeGripTuning tube) {
+  Race race(track,rules,tube);
   for (const auto input : inputs) { race.step(input); }
   return race.state();
 }
-State replay(const Course& course, std::span<const Input> inputs, RunRules rules) {
-  Race race(course,rules);
+State replay(const Course& course, std::span<const Input> inputs, RunRules rules,TubeGripTuning tube) {
+  Race race(course,rules,tube);
   for (const auto input : inputs) { race.step(input); }
   return race.state();
 }

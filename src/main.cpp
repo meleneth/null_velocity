@@ -3,19 +3,51 @@
 
 #include <algorithm>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <exception>
 #include <iostream>
 #include <string_view>
+#include <stdexcept>
+#include <string>
 #include <thread>
 
 int main(int argc, char** argv) {
   try {
-    const bool handling=argc==2 && std::string_view(argv[1])=="--handling";
+    bool handling=false,practice=false,headless=false;
+    simulation::TubeGripTuning tube;
+    for(int i=1;i<argc;++i) {
+      const std::string_view arg(argv[i]);
+      const auto value=[&]() {
+        if(i+1>=argc) { throw std::invalid_argument("missing value for "+std::string(arg)); }
+        const std::string_view raw(argv[++i]);
+        int parsed{};
+        const auto result=std::from_chars(raw.data(),raw.data()+raw.size(),parsed);
+        if(result.ec!=std::errc{} || result.ptr!=raw.data()+raw.size()) {
+          throw std::invalid_argument("invalid integer for "+std::string(arg));
+        }
+        return parsed;
+      };
+      if(arg=="--handling") { handling=true; }
+      else if(arg=="--practice") { practice=true; }
+      else if(arg=="--headless") { headless=true; }
+      else if(arg=="--tube-grip-speed") { tube.engage_speed=value(); }
+      else if(arg=="--tube-corner-bias") { tube.corner_bias=value(); }
+      else if(arg=="--tube-grip-hysteresis") { tube.hysteresis=value(); }
+      else if(arg=="--tube-recovery-speed") { tube.recovery_velocity=value(); }
+      else if(arg=="--help") {
+        std::cout<<"Usage: null_velocity [--handling|--practice] [--headless]\n"
+          "  --tube-grip-speed N       straight tube engage speed (1100)\n"
+          "  --tube-corner-bias N       maximum inside grip penalty (500)\n"
+          "  --tube-grip-hysteresis N   speed below threshold before release (40)\n"
+          "  --tube-recovery-speed N    downhill slip speed (160)\n"
+          "  All speeds are mm per 120 Hz tick.\n";
+        return 0;
+      } else { throw std::invalid_argument("unknown argument "+std::string(arg)); }
+    }
     const auto course=handling ? simulation::make_handling_course() : simulation::make_course();
-    const bool practice=handling || (argc==2 && std::string_view(argv[1])=="--practice");
-    simulation::Race race(course,practice ? simulation::RunRules{} : simulation::arcade_rules);
-    if (argc == 2 && std::string_view(argv[1]) == "--headless") {
+    simulation::Race race(course,(handling || practice) ? simulation::RunRules{} : simulation::arcade_rules,tube);
+    if (headless) {
       while (race.state().phase == simulation::Phase::countdown ||
              race.state().phase == simulation::Phase::racing) { race.step({}); }
       std::cout << "ticks=" << race.state().tick << " hash="

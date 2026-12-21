@@ -908,6 +908,11 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
   if (threatened && state.phase==simulation::Phase::racing) {
     centered_text(&canvas,0.0F,h*0.5F-48.0F,logical_width,"INCOMING FIRE - CHANGE LANE",255,92,60);
   }
+  if(state.phase==simulation::Phase::racing && current_route.track.enclosed(state.distance_mm)) {
+    centered_text(&canvas,0.0F,h*0.5F-64.0F,logical_width,
+      state.tube_grip ? "TUBE GRIP ACTIVE" : "LOW GRIP / BOOST OR MOVE OUTSIDE",
+      state.tube_grip ? 90 : 255,state.tube_grip ? 255 : 162,state.tube_grip ? 178 : 64);
+  }
   fork_hud(&canvas,course,state,w*0.5F);
   if (state.boost_ticks>0) {
     canvas.color(80,255,160,255);
