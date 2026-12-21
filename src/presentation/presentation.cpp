@@ -350,14 +350,6 @@ void other_vehicle(MeshBatch& batch,const Camera& camera,const ShipPose& pose,
   }
 }
 
-std::string route_label(std::string_view name) {
-  std::string label(name);
-  for (auto& c:label) {
-    if (c=='_') { c=' '; }
-    else if (c>='a' && c<='z') { c=static_cast<char>(c-'a'+'A'); }
-  }
-  return label;
-}
 void hud_rect(SDL_Renderer* renderer,float x,float y,float w,float h,
               Uint8 r,Uint8 g,Uint8 b) {
   SDL_SetRenderDrawColor(renderer,r,g,b,255);
@@ -375,52 +367,107 @@ void centered_text(SDL_Renderer* renderer,float x,float y,float width,
   if (value.size()>max_chars) { value.resize(max_chars); }
   hud_text(renderer,x+(width-static_cast<float>(value.size())*8.0F)*0.5F,y,value.c_str(),r,g,b);
 }
-void fork_card(SDL_Renderer* renderer,const simulation::Route& route,float x,float y,
-               float width,bool left_side,bool highlighted) {
-  const Uint8 r=left_side ? 255 : 36;
-  const Uint8 g=left_side ? 108 : 218;
-  const Uint8 b=left_side ? 45 : 238;
-  hud_rect(renderer,x,y,width,41.0F,14,23,38);
-  hud_rect(renderer,x,y,width,highlighted ? 3.0F : 1.0F,r,g,b);
-  centered_text(renderer,x,y+6.0F,width,
-    (left_side ? "< " : "")+route_label(route.name)+(left_side ? "" : " >"),r,g,b);
-  const auto boosts=std::count_if(route.track.features().begin(),route.track.features().end(),
-    [](const simulation::Feature& item){return item.kind==simulation::FeatureKind::boost;});
-  std::array<char,64> detail{};
-  std::snprintf(detail.data(),detail.size(),"%d M / %d BOOSTS",route.track.length_mm()/1000,
-                static_cast<int>(boosts));
-  centered_text(renderer,x,y+18.0F,width,detail.data());
-  if (highlighted) { centered_text(renderer,x,y+30.0F,width,"CURRENT LANE",r,g,b); }
+// Sparse, emissive road tiles: a repeating outward arrow in each half of the road.
+void fork_road_leds(MeshBatch& batch,const Camera& camera,const simulation::Track& road,
+                    int start,int end,double animation) {
+  constexpr int period=30000;
+  constexpr int pitch=2000;
+  for(int at=start;at<end;at+=pitch) {
+    const int row=((road.length_mm()-at)/pitch)%(period/pitch);
+    if (row>6) { continue; }
+    const auto a=road.sample(static_cast<double>(at));
+    const auto b=road.sample(static_cast<double>(std::min(at+1400,end)));
+    if (a.sweep_radians>=0.6 || b.sweep_radians>=0.6) { continue; }
+    const int column=3-std::abs(row-3);
+    const double center=0.15+static_cast<double>(column)*0.077;
+    const double pulse=0.35+0.65*(0.5+0.5*std::cos(animation*8.0-
+      static_cast<double>(column)*1.0+static_cast<double>(at/period)*0.8));
+    for(const int direction:{-1,1}) {
+      const double x=static_cast<double>(direction)*center;
+      const Color base=direction<0 ? orange : cyan;
+      const float brightness=static_cast<float>(pulse);
+      const Color lamp{base.r*brightness,base.g*brightness,base.b*brightness,1.0F};
+      strip_v(batch,camera,lamp,a,b,(x-0.032)*a.width_m,(x+0.032)*a.width_m,
+        (x-0.032)*b.width_m,(x+0.032)*b.width_m,0.085);
+    }
+  }
+}
+
+using LedGlyph=std::array<std::string_view,7>;
+constexpr LedGlyph chevron{"...#.","..#..",".#...","#....",".#...","..#..","...#."};
+constexpr LedGlyph clock_icon{".###.","#...#","#.#.#","#.###","#...#","#...#",".###."};
+constexpr LedGlyph boost_icon{"...#.","..#..",".#...","#####","...#.","..#..",".#..."};
+constexpr LedGlyph repair_icon{"..#..","..#..","..#..","#####","..#..","..#..","..#.."};
+constexpr LedGlyph target_icon{"..#..",".###.","#...#","##.##","#...#",".###.","..#.."};
+void led_glyph(SDL_Renderer* renderer,const LedGlyph& glyph,float x,float y,
+               float pitch,bool mirror,Color color,float brightness) {
+  const auto channel=[brightness](float value) {
+    return static_cast<Uint8>(std::clamp(value*brightness,0.0F,1.0F)*255.0F);
+  };
+  for(std::size_t row=0;row<glyph.size();++row) {
+    for(std::size_t col=0;col<glyph[row].size();++col) {
+      if (glyph[row][col]!='#') { continue; }
+      const auto point=mirror ? glyph[row].size()-1-col : col;
+      hud_rect(renderer,x+static_cast<float>(point)*pitch,y+static_cast<float>(row)*pitch,
+        pitch-0.65F,pitch-0.65F,channel(color.r),channel(color.g),channel(color.b));
+    }
+  }
+}
+int feature_count(const simulation::Route& route,simulation::FeatureKind kind) {
+  return static_cast<int>(std::count_if(route.track.features().begin(),route.track.features().end(),
+    [kind](const simulation::Feature& item) { return item.kind==kind; }));
+}
+int target_count(const simulation::Route& route) {
+  return feature_count(route,simulation::FeatureKind::target)+static_cast<int>(
+    std::count_if(route.vehicles.begin(),route.vehicles.end(),[](const simulation::VehicleSpec& item) {
+      return item.kind==simulation::VehicleKind::hostile;
+    }));
+}
+struct ForkBenefit { const LedGlyph* icon; std::string label; };
+ForkBenefit fork_benefit(const simulation::Route& route,const simulation::Route& alternative) {
+  using simulation::FeatureKind;
+  const int length=route.track.length_mm()/1000;
+  if (route.track.length_mm()<alternative.track.length_mm()) { return {&clock_icon,"SHORT "+std::to_string(length)+"M"}; }
+  const int boosts=feature_count(route,FeatureKind::boost);
+  const int repairs=feature_count(route,FeatureKind::repair);
+  const int targets=target_count(route);
+  if (boosts>feature_count(alternative,FeatureKind::boost)) { return {&boost_icon,std::to_string(boosts)+" BOOST"}; }
+  if (repairs>feature_count(alternative,FeatureKind::repair)) { return {&repair_icon,std::to_string(repairs)+" REPAIR"}; }
+  if (targets>target_count(alternative)) { return {&target_icon,std::to_string(targets)+" TARGET"}; }
+  return {&clock_icon,std::to_string(length)+"M LEG"};
+}
+void fork_indicator(SDL_Renderer* renderer,const simulation::Route& route,
+                    const simulation::Route& alternative,float x,float y,bool left_side,
+                    bool highlighted,double animation) {
+  const Color color=left_side ? orange : cyan;
+  constexpr float pitch=3.0F;
+  constexpr float arrow_spacing=21.0F;
+  for(int i=0;i<3;++i) {
+    const int order=left_side ? 2-i : i;
+    const double pulse=0.5+0.5*std::cos(animation*9.0-static_cast<double>(order)*2.1);
+    const float brightness=(highlighted ? 0.58F : 0.28F)+static_cast<float>(pulse)*
+      (highlighted ? 0.42F : 0.62F);
+    led_glyph(renderer,chevron,x+static_cast<float>(i)*arrow_spacing,y,pitch,!left_side,color,brightness);
+  }
+  const auto benefit=fork_benefit(route,alternative);
+  led_glyph(renderer,*benefit.icon,x,y+26.0F,2.0F,false,color,1.0F);
+  hud_text(renderer,x+14.0F,y+29.0F,benefit.label.c_str(),225,243,250);
 }
 void fork_hud(SDL_Renderer* renderer,const simulation::Course& course,const simulation::State& state,
               float screen_width) {
-  constexpr int warning_mm=650000;
   const auto& route=course.route(state.route_id);
   const int remaining=route.track.length_mm()-state.distance_mm;
-  const float width=std::min(530.0F,screen_width-24.0F);
-  if (width<160.0F) { return; }
-  const float x=(screen_width-width)*0.5F;
-  constexpr float y=75.0F;
-  if (route.fork() && remaining<=warning_mm) {
-    const bool choose=remaining<=400000 && !route.track.enclosed(state.distance_mm);
-    hud_rect(renderer,x,y,width,79.0F,7,12,22);
-    std::array<char,80> title{};
-    const double seconds=static_cast<double>(remaining)/
-      static_cast<double>(std::max(1,state.speed_mm_per_tick)*simulation::tick_rate);
-    std::snprintf(title.data(),title.size(),"FORK AHEAD: %d M / ~%.1f S",remaining/1000,seconds);
-    centered_text(renderer,x,y+5.0F,width,title.data(),255,227,120);
-    const float card_width=(width-12.0F)*0.5F;
-    fork_card(renderer,course.route(route.left),x+4.0F,y+19.0F,card_width,true,
-              choose && state.lateral_mm<0);
-    fork_card(renderer,course.route(route.right),x+8.0F+card_width,y+19.0F,card_width,false,
-              choose && state.lateral_mm>=0);
-    centered_text(renderer,x,y+64.0F,width,"STEER INTO YOUR CHOSEN HALF BEFORE THE SPLIT");
-    const float progress=1.0F-static_cast<float>(remaining)/static_cast<float>(warning_mm);
-    hud_rect(renderer,x,y+77.0F,width*std::clamp(progress,0.0F,1.0F),2.0F,255,227,120);
-  } else if (route.parent>=0 && state.distance_mm<100000) {
-    hud_rect(renderer,x,y,width,18.0F,7,12,22);
-    centered_text(renderer,x,y+5.0F,width,"ROUTE LOCKED: "+route_label(route.name),120,245,180);
+  if (state.phase!=simulation::Phase::racing || !route.fork() || remaining>650000 || screen_width<250.0F) {
+    return;
   }
+  const double animation=static_cast<double>(state.tick)/simulation::tick_rate;
+  const bool choose=remaining<=400000 && !route.track.enclosed(state.distance_mm);
+  const auto& left_route=course.route(route.left);
+  const auto& right_route=course.route(route.right);
+  constexpr float y=82.0F;
+  fork_indicator(renderer,left_route,right_route,12.0F,y,true,choose && state.lateral_mm<0,animation);
+  fork_indicator(renderer,right_route,left_route,screen_width-120.0F,y,false,
+                 choose && state.lateral_mm>=0,animation);
 }
 
 }
@@ -629,6 +676,7 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
       if ((start/spacing)%2==0) {
         strip(batch,camera,side,a,b,-0.09,0.09,0.04);
       }
+      fork_road_leds(batch,camera,road,start,end,animation);
     }
     if (end==road.length_mm()) {
       const auto marker=road.sample(static_cast<double>(end-1000));
