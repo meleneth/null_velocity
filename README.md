@@ -46,4 +46,6 @@ Feral actions require a clean Git working tree. Generators commit each logical c
 - Edit `content/tracks.rb`; `tools/generate_tracks.rb` generates a build-directory header for `simulation`.
 <!-- feral:entry:7573653a6d616e79666f6c64 -->
 - Recipe `manyfold` (`c1ead808f74c7180ff69e959b85bfe284a98d231`) provides build-time functions.
+<!-- feral:entry:6173736574733a7363656e6572793a70726573656e746174696f6e -->
+- Manyfold cooks `assets/scenery/` and embeds the bundle in `presentation`. Native Linux/Android only.
 <!-- feral:capabilities:end -->
