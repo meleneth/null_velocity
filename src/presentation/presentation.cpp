@@ -111,8 +111,9 @@ void draw_effect(MeshBatch& batch,const Camera& camera,const simulation::Course&
     }
     return;
   }
-  const bool blast=effect.kind==simulation::EffectKind::blast || effect.kind==simulation::EffectKind::impact;
-  const Color color=blast ? Color{1.0F,0.51F,0.15F,1.0F} :
+  const bool plasma=effect.kind==simulation::EffectKind::plasma_impact;
+  const bool blast=plasma || effect.kind==simulation::EffectKind::blast || effect.kind==simulation::EffectKind::impact;
+  const Color color=plasma ? Color{0.20F,0.80F,1.0F,1.0F} : blast ? Color{1.0F,0.51F,0.15F,1.0F} :
     (effect.kind==simulation::EffectKind::repair ? cyan : boost_color);
   batch.light(center,color,static_cast<float>((1.0-age/.85)*18.0),6.0F);
   const double radius=(blast?1.0:0.7)+age*(blast?12.0:8.0);
@@ -538,7 +539,7 @@ void Display::update_audio(const simulation::State& state) {
   else if (state.damage_taken>audio_damage_) { cue(95,-60,180); }
   else if (state.checkpoints>audio_gates_) { cue(680,500,220); }
   else if (state.boosts>audio_boosts_) { cue(170,500,240); }
-  else if (state.shots>audio_shots_) { cue(980,-700,75); }
+  else if (state.shots>audio_shots_) { cue(380,-220,85); }
   else if (state.timed && state.phase==simulation::Phase::racing && seconds<=5 && seconds!=audio_seconds_) { cue(330,0,100); }
   audio_phase_=state.phase;
   audio_shots_=state.shots;
@@ -782,26 +783,40 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
   batch.surface=Surface::vehicle;
   for(const auto& vehicle:moving) { other_vehicle(batch,camera,vehicle.pose,*vehicle.spec,animation); }
 
-  if (state.beam_ticks>0 && state.route_id==position.route_id &&
-      static_cast<double>(state.beam_end_mm)>distance_mm+1800.0) {
-    const double beam_x=static_cast<double>(state.beam_lateral_mm)/1000.0;
-    const Color beam_color=state.beam_hit ? Color{1.0F,0.76F,0.25F,1.0F} :
-                                          Color{0.43F,0.95F,1.0F,1.0F};
-    const int beam_start=static_cast<int>(distance_mm)+1800;
-    for (int start=beam_start;start<state.beam_end_mm;start+=4000) {
-      const auto a=track.sample(static_cast<double>(start));
-      const auto b=track.sample(static_cast<double>(std::min(start+4000,state.beam_end_mm)));
-      strip(batch,camera,beam_color,a,b,beam_x-0.23,beam_x+0.23,0.75);
-      polygon(batch,camera,beam_color,{a.surface(beam_x,0.52),a.surface(beam_x,1.02),
-        b.surface(beam_x,1.02),b.surface(beam_x,0.52)});
-      strip(batch,camera,{0.96F,1.0F,1.0F,1.0F},a,b,beam_x-0.065,beam_x+0.065,0.82);
+  for(const auto& bolt:state.plasma) {
+    if(bolt.remaining_mm==0) { continue; }
+    const auto& bolt_track=course.route(bolt.route_id).track;
+    const double at=std::lerp(static_cast<double>(bolt.previous_distance_mm),
+                              static_cast<double>(bolt.distance_mm),position.alpha);
+    const auto bolt_frame=bolt_track.sample(at);
+    const double bolt_x=static_cast<double>(bolt.lateral_mm)/1000.0;
+    const auto center=bolt_frame.surface(bolt_x,0.95);
+    const auto radial_right=bolt_frame.surface_right(bolt_x);
+    const auto radial_up=bolt_frame.surface_up(bolt_x);
+    const auto nose=center+bolt_frame.forward*0.88;
+    const auto tail=center-bolt_frame.forward*1.55;
+    const auto waist=center-bolt_frame.forward*0.22;
+    constexpr Color core{0.93F,1.0F,1.0F,1.0F};
+    constexpr Color shell{0.15F,0.75F,1.0F,1.0F};
+    const double radius=0.43+0.06*std::sin(animation*48.0+at/1300.0);
+    // A three-dimensional luminous packet, with a compact tapered wake.
+    for(int i=0;i<12;++i) {
+      const double angle=tau*static_cast<double>(i)/12.0+animation*14.0;
+      const double next=tau*static_cast<double>(i+1)/12.0+animation*14.0;
+      const auto r=radial_right*std::cos(angle)+radial_up*std::sin(angle);
+      const auto q=radial_right*std::cos(next)+radial_up*std::sin(next);
+      const auto a=center+r*radius,b=center+q*radius;
+      const auto c=waist+r*(radius*0.76),d=waist+q*(radius*0.76);
+      polygon(batch,camera,core,{nose,a,b});
+      polygon(batch,camera,shell,{a,c,d,b});
+      polygon(batch,camera,{0.12F,0.48F,0.96F,1.0F},{c,tail,d});
     }
-    if (state.beam_hit) {
-      const auto impact=track.sample(static_cast<double>(state.beam_end_mm));
-      polygon(batch,camera,beam_color,{impact.surface(beam_x,1.55),
-        impact.surface(beam_x+0.55,0.75),impact.surface(beam_x,0.05),
-        impact.surface(beam_x-0.55,0.75)});
+    for(int i=0;i<3;++i) {
+      const double offset=1.8+0.52*i;
+      const auto ember=center-bolt_frame.forward*offset+radial_right*(0.17*std::sin(animation*40.0+i));
+      spark(batch,camera,ember,0.15-0.035*i,shell);
     }
+    batch.light(center,cyan,8.0F,4.5F);
   }
 
   // Detached parts retain the authored shape and fly away from the impact frame.
@@ -830,7 +845,7 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
   pose.forward=pose.forward*1.10;
   player_ship(batch,camera,pose,state.parts,state.damage_flash,animation,
               static_cast<double>(state.speed_mm_per_tick),state.boost_ticks>0);
-  if(state.beam_ticks>0) {
+  if(state.muzzle_flash_ticks>0) {
     const Vec3 muzzle=pose.at(0.0,0.75,2.2);
     batch.light(muzzle,cyan,12.0F,6.0F);
     ring(batch,camera,muzzle,camera.right,camera.up,0.75,0.24,cyan,12);
@@ -868,12 +883,12 @@ void Display::draw(const simulation::Course& course,const simulation::State& sta
                 state.score,std::max(1,state.combo),state.hits);
   hud_text(&canvas,12.0F,54.0F,line.data(),255,225,135);
   if (state.phase==simulation::Phase::racing) {
-    const auto contact=simulation::pulse_contact(current_route,state);
+    const auto contact=simulation::aim_contact(current_route,state);
     const bool traffic=contact.kind==simulation::ContactKind::traffic;
     const bool lock=contact.kind==simulation::ContactKind::hostile ||
                     contact.kind==simulation::ContactKind::feature;
     const std::string status=traffic ? "INVULNERABLE TRAFFIC - DODGE" :
-      (lock ? "TARGET IN RANGE / FIRE" : (state.fire_cooldown>0 ? "PULSE RECHARGING" : "PULSE READY / 80 M RANGE"));
+      (lock ? "TARGET ALIGNED / LEAD MOVING CRAFT" : (state.fire_cooldown>0 ? "PLASMA RECHARGING" : "PLASMA READY / 80 M RANGE"));
     centered_text(&canvas,0.0F,h*0.5F-32.0F,w*0.5F,status,
                   (traffic||lock) ? 255 : 115,(traffic||lock) ? 162 : 225,(traffic||lock) ? 64 : 245);
   }

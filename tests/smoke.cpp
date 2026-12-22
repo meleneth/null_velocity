@@ -277,7 +277,7 @@ TEST_CASE("invalid fork references and nonpartitioning child widths are rejected
   REQUIRE_THROWS_AS(Course(cycle),std::invalid_argument);
 }
 
-TEST_CASE("pulse selects nearest aligned target and destroys it once") {
+TEST_CASE("plasma travels before striking the nearest aligned target and holds its launch lane") {
   const std::array segments{SegmentSpec{100000,0,0}};
   const std::array features{
     Feature{FeatureKind::target,10000,3000,500,250},
@@ -285,13 +285,29 @@ TEST_CASE("pulse selects nearest aligned target and destroys it once") {
     Feature{FeatureKind::target,30000,0,500,250}};
   const Track track(16000,segments,features);
   Race race(track);
-  REQUIRE(pulse_target(track,race.state(),0)==1);
+  REQUIRE(aim_target(track,race.state(),0)==1);
   race.step({0,false,true});
+  REQUIRE(race.state().shots==1);
+  REQUIRE(race.state().hits==0);
+  REQUIRE(race.state().plasma[0].distance_mm==plasma_muzzle_mm);
+  const auto launch=race.state();
+  auto modified=launch;
+  modified.plasma[0].distance_mm+=1;
+  REQUIRE(fingerprint(modified)!=fingerprint(launch));
+  race.step({steering_max,false});
+  REQUIRE(race.state().plasma[0].distance_mm==plasma_muzzle_mm+plasma_speed_mm_per_tick);
+  REQUIRE(race.state().plasma[0].lateral_mm==launch.lateral_mm);
+  for(int i=1;i<5;++i) { race.step({}); }
+  REQUIRE_FALSE(race.state().feature_destroyed(1));
+  race.step({});
   REQUIRE(race.state().feature_destroyed(1));
   REQUIRE_FALSE(race.state().feature_destroyed(0));
   REQUIRE(race.state().score==100);
   REQUIRE(race.state().hits==1);
-  for(int i=0;i<pulse_cooldown_ticks;++i) { race.step({0,false,true}); }
+  while(race.state().fire_cooldown>0) { race.step({}); }
+  race.step({0,false,true});
+  REQUIRE_FALSE(race.state().feature_destroyed(2));
+  for(int i=0;i<12 && race.state().hits<2;++i) { race.step({}); }
   REQUIRE(race.state().feature_destroyed(2));
   REQUIRE(race.state().score==600);
   REQUIRE(race.state().combo==2);
@@ -302,6 +318,93 @@ TEST_CASE("pulse selects nearest aligned target and destroys it once") {
   REQUIRE(race.state().score==1100);
   race.reset();
   REQUIRE(race.state()==State{});
+}
+
+TEST_CASE("plasma sweeps moving vehicles and is stopped by invulnerable traffic") {
+  const std::array segments{SegmentSpec{200000,0,0}};
+  const std::array vehicles{
+    VehicleSpec{VehicleKind::traffic,10000,0,1000,300,0,0},
+    VehicleSpec{VehicleKind::hostile,18000,0,1000,300,0,500},
+    VehicleSpec{VehicleKind::hostile,22000,4000,1000,300,0,500}};
+  const std::array routes{RouteSpec{"test",24000,segments,{},-1,-1,vehicles}};
+  const Course course(routes);
+  Race race(course);
+  race.step({0,false,true});
+  for(int i=0;i<30;++i) { race.step({}); }
+  REQUIRE(race.state().hits==0);
+  REQUIRE(race.state().vehicles[0].phase==VehiclePhase::active);
+  REQUIRE(race.state().vehicles[1].phase==VehiclePhase::active);
+  REQUIRE(std::all_of(race.state().plasma.begin(),race.state().plasma.end(),
+    [](const PlasmaBolt& bolt){return bolt.remaining_mm==0;}));
+  // Fire on a separate course with no blocker: a moving hostile is only removed on arrival.
+  const std::array hostile{VehicleSpec{VehicleKind::hostile,18000,0,1000,300,0,500}};
+  const std::array clear_routes{RouteSpec{"test",24000,segments,{},-1,-1,hostile}};
+  const Course clear_course(clear_routes);
+  Race clear(clear_course);
+  clear.step({0,false,true});
+  REQUIRE(clear.state().hits==0);
+  for(int i=0;i<20 && clear.state().hits==0;++i) { clear.step({}); }
+  REQUIRE(clear.state().vehicles[0].phase==VehiclePhase::destroyed);
+  REQUIRE(clear.state().hits==1);
+  REQUIRE(clear.state().score==500);
+}
+
+TEST_CASE("moving targets can dodge plasma after launch") {
+  const std::array segments{SegmentSpec{200000,0,0}};
+  const std::array vehicles{VehicleSpec{VehicleKind::hostile,60000,2950,300,300,3000,500}};
+  const std::array routes{RouteSpec{"test",24000,segments,{},-1,-1,vehicles}};
+  const Course course(routes);
+  Race race(course);
+  race.step({0,false,true});
+  REQUIRE(std::abs(race.state().vehicles[0].lateral_mm)<=plasma_radius_mm);
+  REQUIRE(race.state().shots==1);
+  for(int i=0;i<30;++i) { race.step({}); }
+  REQUIRE(race.state().hits==0);
+  REQUIRE(race.state().vehicles[0].phase==VehiclePhase::active);
+}
+
+TEST_CASE("plasma is cleared at a fork and cannot hit a sibling route") {
+  const std::array root{SegmentSpec{100000,0,0}};
+  const std::array left{SegmentSpec{100000,-10,0}};
+  const std::array right{SegmentSpec{100000,10,0}};
+  const std::array targets{Feature{FeatureKind::target,10000,0,1000,250}};
+  const std::array routes{RouteSpec{"root",24000,root,{},1,2},
+                          RouteSpec{"left",12000,left,targets},
+                          RouteSpec{"right",12000,right,targets}};
+  const Course course(routes);
+  Race race(course);
+  while(race.state().distance_mm<95000) { race.step({0,true}); }
+  race.step({0,true,true});
+  REQUIRE(race.state().shots==1);
+  REQUIRE(race.state().plasma[0].remaining_mm>0);
+  while(race.state().route_id==0) { race.step({}); }
+  REQUIRE(race.state().route_id==2);
+  REQUIRE(std::all_of(race.state().plasma.begin(),race.state().plasma.end(),
+    [](const PlasmaBolt& bolt){return bolt.remaining_mm==0;}));
+  REQUIRE_FALSE(race.state().feature_destroyed(course.route(1).feature_offset));
+  REQUIRE_FALSE(race.state().feature_destroyed(course.route(2).feature_offset));
+}
+
+TEST_CASE("plasma has bounded range, concurrent bolts and a deterministic reset") {
+  const std::array segments{SegmentSpec{200000,0,0}};
+  const std::array features{Feature{FeatureKind::target,81000,0,500,250}};
+  const Track track(24000,segments,features);
+  Race race(track);
+  for(int i=0;i<=plasma_cooldown_ticks;++i) { race.step({0,false,true}); }
+  REQUIRE(race.state().shots==2);
+  REQUIRE(std::count_if(race.state().plasma.begin(),race.state().plasma.end(),
+    [](const PlasmaBolt& bolt){return bolt.remaining_mm>0;})==2);
+  // Only the first shot has a target outside its range; don't use the later
+  // shot for that assertion because the craft has moved forward.
+  Race range(track);
+  range.step({0,false,true});
+  for(int i=0;i<30;++i) { range.step({}); }
+  REQUIRE(range.state().hits==0);
+  REQUIRE_FALSE(range.state().feature_destroyed(0));
+  REQUIRE(std::all_of(range.state().plasma.begin(),range.state().plasma.end(),
+    [](const PlasmaBolt& bolt){return bolt.remaining_mm==0;}));
+  range.reset();
+  REQUIRE(range.state()==State{});
 }
 TEST_CASE("firing is deterministic across route feature offsets") {
   const auto course=make_course();
@@ -329,7 +432,7 @@ TEST_CASE("variable width interpolates and fork children inherit the exit width"
   REQUIRE(course.route(1).track.half_width_mm(220000)==8000);
   REQUIRE(std::abs(track.sample(250000.0).width_m-36.0)<1e-10);
 }
-TEST_CASE("invulnerable traffic blocks pulses and contact damages the hull") {
+TEST_CASE("invulnerable traffic blocks plasma and contact damages the hull") {
   const std::array segments{SegmentSpec{100000,0,0}};
   const std::array vehicles{VehicleSpec{VehicleKind::traffic,10000,0,1000,100,0,0}};
   const std::array routes{RouteSpec{"root",24000,segments,{},-1,-1,vehicles}};

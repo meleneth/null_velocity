@@ -4,7 +4,7 @@ An original high-speed 3D arcade tunnel racer: aggressive forward momentum, bank
 
 Repository and executable: `null_velocity`.
 
-**Status:** native vertical slice — Glass Relay, an original banked causeway with enclosed traversal and two successive physical forks leading to four alternate finishes (6.15–7.09 km), analog gamepad steering, braking, pulse combat, moving traffic and hostile craft, shield/hull damage and arcade scoring.
+**Status:** native vertical slice — Glass Relay, an original banked causeway with enclosed traversal and two successive physical forks leading to four alternate finishes (6.15–7.09 km), analog gamepad steering, braking, plasma combat, moving traffic and hostile craft, shield/hull damage and arcade scoring.
 
 ## Bootstrap
 
@@ -42,9 +42,9 @@ Current scope: directed split trees with lane-based route selection, no converge
 
 ## Arcade combat and scoring
 
-Hold fire to launch the surface-guided pulse cannon at 10 shots per second. The deterministic hitscan selects the nearest aligned live barrier or target up to 80 m ahead on the current route. Targets are magenta diamonds; barriers are orange. A successful shot removes the encounter and awards its authored points, with a combo multiplier of up to five for hits within a four-second window. Boosts award their authored points, impacts deduct 100 (minimum score zero) and reset the combo, and finishing awards 500. Misses do not immediately reset the combo. The score, destroyed-feature flags, combo timing, weapon cooldown and bounded effect event ring are replay state. The HUD shares the simulation's target query.
+Hold fire to launch the surface-guided plasma cannon at 10 shots per second. Each discrete bolt travels at 3,200 mm/tick (384 m/s) up to 80 m ahead from the player, retains its launch lane, and resolves the earliest swept collision with a live barrier, target, moving hostile or invulnerable traffic. Targets are magenta diamonds; barriers are orange. A successful hit removes the encounter and awards its authored points, with a combo multiplier of up to five for hits within a four-second window. Boosts award their authored points, impacts deduct 100 (minimum score zero) and reset the combo, and finishing awards 500. Misses do not immediately reset the combo. Projectile slots, cooldown, score, destroyed-feature flags, combo timing and effect events are deterministic replay state. The HUD shows current alignment, not a guaranteed future hit. Bolts expire at the route boundary; they do not choose a fork.
 
-Author encounters in track coordinates using e.g. `target at: 65_000, lateral: 0, half_width: 800, points: 250`. Barriers and boosts also accept points. A course supports at most 1024 authored feature instances with stable IDs across routes. The weapon is a surface-guided hitscan, not simulated projectile ballistics. It now also targets moving hostile craft. The bounded authored vehicles use explicit stable indexed component state; a more general ECS-driven encounter simulation remains future work.
+Author encounters in track coordinates using e.g. `target at: 65_000, lateral: 0, half_width: 800, points: 250`. Barriers and boosts also accept points. A course supports at most 1024 authored feature instances with stable IDs across routes. The weapon uses deterministic surface-guided projectile flight and swept impacts, including moving hostile craft. The bounded authored vehicles use explicit stable indexed component state; a more general ECS-driven encounter simulation remains future work.
 
 ## Moving encounters and damage
 
@@ -56,7 +56,7 @@ hostile at: 430_000, lateral: 4_000, speed: 300, weave: 1_500
 repair at: 350_000, lateral: 0
 ~~~
 
-Amber cargo traffic is invulnerable and blocks pulses. Red hostile craft can be destroyed for points and periodically telegraph a lane-targeted attack: change lanes before the attack resolves or destroy the hostile during the warning. Traffic collisions damage the player but the traffic remains active. Up to 128 authored moving vehicles have stable deterministic identities across the course.
+Amber cargo traffic is invulnerable and blocks plasma bolts. Red hostile craft can be destroyed for points and periodically telegraph a lane-targeted attack: change lanes before the attack resolves or destroy the hostile during the warning. Traffic collisions damage the player but the traffic remains active. Up to 128 authored moving vehicles have stable deterministic identities across the course.
 
 The player has 100 shield and 100 hull. Contact deals some piercing hull damage even with shield available; hostile fire is absorbed by shield first. Hull damage progressively detaches six visual combat craft modules (paired wings, paired engine nacelles, nose fairing, paired stabilizer assembly). Debris is reconstructed from the impact frame and detachment tick. Repair pickups replenish 45 shield and 25 hull, capped at 100, but do not regenerate detached modules. Hull zero ends the run. Damage, surviving modules, moving vehicle positions and behavior are included in the deterministic state fingerprint. Detachable parts and debris are currently presentation effects, not separately collidable rigid bodies.
 

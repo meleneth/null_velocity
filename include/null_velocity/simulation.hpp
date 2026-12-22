@@ -33,8 +33,12 @@ struct SegmentSpec {
 enum class FeatureKind { boost, barrier, target, repair };
 constexpr int small_width_mm=16000, medium_width_mm=24000, big_width_mm=48000;
 constexpr int max_features = 1024;
-constexpr int pulse_range_mm = 80000;
-constexpr int pulse_cooldown_ticks = 12;
+constexpr int plasma_range_mm = 80000;
+constexpr int plasma_cooldown_ticks = 12;
+constexpr int plasma_speed_mm_per_tick = 3200;
+constexpr int plasma_radius_mm = 350;
+constexpr int plasma_muzzle_mm = 1800;
+constexpr int plasma_slots = 1 + plasma_range_mm / (plasma_speed_mm_per_tick * plasma_cooldown_ticks);
 struct Feature {
   FeatureKind kind;
   int distance_mm, lateral_mm, half_width_mm;
@@ -152,7 +156,7 @@ struct DetachedPart {
   int route_id{},distance_mm{},lateral_mm{};
   bool operator==(const DetachedPart&) const = default;
 };
-enum class EffectKind { none, blast, impact, boost, repair, hostile_fire };
+enum class EffectKind { none, blast, impact, boost, repair, hostile_fire, plasma_impact };
 struct Effect {
   EffectKind kind{EffectKind::none};
   std::uint64_t tick{};
@@ -160,6 +164,10 @@ struct Effect {
   bool operator==(const Effect&) const = default;
 };
 constexpr int effect_slots=48;
+struct PlasmaBolt {
+  int route_id{}, distance_mm{}, previous_distance_mm{}, lateral_mm{}, remaining_mm{};
+  bool operator==(const PlasmaBolt&) const = default;
+};
 struct State {
   std::uint64_t tick{};
   int distance_mm{}, lateral_mm{}, lateral_velocity{}; // current route coordinates
@@ -173,8 +181,8 @@ struct State {
   bool timed{};
   int score{}, combo{}, combo_ticks{};
   int shots{}, hits{}, destroyed{};
-  int fire_cooldown{}, beam_ticks{}, beam_end_mm{}, beam_lateral_mm{};
-  bool beam_hit{};
+  int fire_cooldown{}, muzzle_flash_ticks{};
+  std::array<PlasmaBolt,plasma_slots> plasma{};
   int shield{100}, hull{100}, repairs{}, traffic_impacts{}, hostile_hits{};
   unsigned parts{all_parts};
   int damage_flash{};
@@ -202,7 +210,9 @@ private:
   void traverse(int travel_mm, int lateral_mm);
   void refresh_tube_grip();
   [[nodiscard]] int feature_offset() const;
-  void fire_pulse();
+  void fire_plasma();
+  void advance_plasma();
+  void clear_plasma();
   void mark_destroyed(int feature_id);
   void update_vehicles();
   void collide_vehicles(int old_distance,int old_lateral);
@@ -213,11 +223,11 @@ private:
   State state_;
 };
 
-// Returns the first live hittable feature in range, or -1. Same query for fire and HUD.
-int pulse_target(const Track& track,const State& state,int feature_offset);
+// Current alignment only, for HUD guidance; actual impacts use projectile flight.
+int aim_target(const Track& track,const State& state,int feature_offset);
 enum class ContactKind { none, feature, traffic, hostile };
-struct PulseContact { ContactKind kind{ContactKind::none}; int index{-1},distance_mm{}; };
-PulseContact pulse_contact(const Route& route,const State& state);
+struct AimContact { ContactKind kind{ContactKind::none}; int index{-1},distance_mm{}; };
+AimContact aim_contact(const Route& route,const State& state);
 
 [[nodiscard]] Grade finish_grade(const State& state);
 
@@ -225,7 +235,7 @@ PulseContact pulse_contact(const Route& route,const State& state);
 std::uint64_t fingerprint(const State& state);
 State replay(const Track& track, std::span<const Input> inputs, RunRules rules = {}, TubeGripTuning tube = {});
 State replay(const Course& course, std::span<const Input> inputs, RunRules rules = {}, TubeGripTuning tube = {});
-struct RenderPosition { int route_id{}; double distance_mm{}, lateral_mm{}; };
+struct RenderPosition { int route_id{}; double distance_mm{}, lateral_mm{}, alpha{1.0}; };
 RenderPosition interpolate(const Course& course, const State& previous,
                            const State& current, double alpha);
 }

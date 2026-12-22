@@ -399,23 +399,23 @@ bool State::feature_destroyed(int feature_id) const {
   return (destroyed_features[word] & (std::uint64_t{1}<<bit))!=0;
 }
 
-int pulse_target(const Track& track,const State& state,int offset) {
+int aim_target(const Track& track,const State& state,int offset) {
   int index=0;
   for (const auto& item:track.features()) {
     const int id=offset+index++;
     if (item.distance_mm<=state.distance_mm || (item.kind==FeatureKind::boost || item.kind==FeatureKind::repair) ||
         state.feature_destroyed(id)) { continue; }
-    if (item.distance_mm-state.distance_mm>pulse_range_mm) { break; }
+    if (item.distance_mm-state.distance_mm>plasma_range_mm) { break; }
     const int delta=track.lateral_delta(state.lateral_mm,item.lateral_mm,item.distance_mm);
-    if (std::abs(delta)<=item.half_width_mm+200) { return index-1; }
+    if (std::abs(delta)<=item.half_width_mm+plasma_radius_mm) { return index-1; }
   }
   return -1;
 }
 
-PulseContact pulse_contact(const Route& route,const State& state) {
-  PulseContact result{};
-  result.distance_mm=std::min(route.track.length_mm(),state.distance_mm+pulse_range_mm);
-  const int fixed_hit=pulse_target(route.track,state,route.feature_offset);
+AimContact aim_contact(const Route& route,const State& state) {
+  AimContact result{};
+  result.distance_mm=std::min(route.track.length_mm(),state.distance_mm+plasma_range_mm);
+  const int fixed_hit=aim_target(route.track,state,route.feature_offset);
   if (fixed_hit>=0) {
     result={ContactKind::feature,fixed_hit,route.track.features()[static_cast<std::size_t>(fixed_hit)].distance_mm};
   }
@@ -425,7 +425,7 @@ PulseContact pulse_contact(const Route& route,const State& state) {
     if (actor.phase!=VehiclePhase::active || actor.distance_mm<=state.distance_mm ||
         actor.distance_mm>result.distance_mm) { continue; }
     if (std::abs(route.track.lateral_delta(state.lateral_mm,actor.lateral_mm,actor.distance_mm))>
-        spec.half_width_mm+200) { continue; }
+        spec.half_width_mm+plasma_radius_mm) { continue; }
     result={spec.kind==VehicleKind::traffic ? ContactKind::traffic : ContactKind::hostile,
             static_cast<int>(i),actor.distance_mm};
   }
@@ -457,7 +457,7 @@ void Race::damage(int amount,int piercing) {
       s.debris[static_cast<std::size_t>(i)]={s.tick,s.route_id,s.distance_mm,s.lateral_mm};
     }
   }
-  if (s.hull==0) { s.phase=Phase::wrecked; s.beam_ticks=0; }
+  if (s.hull==0) { s.phase=Phase::wrecked; clear_plasma(); }
 }
 
 void Race::update_vehicles() {
@@ -544,40 +544,109 @@ void Race::mark_destroyed(int id) {
   const auto bit=static_cast<unsigned>(id%64);
   state_.destroyed_features.at(word)|=std::uint64_t{1}<<bit;
 }
-void Race::fire_pulse() {
+void Race::clear_plasma() {
+  state_.plasma={};
+  state_.muzzle_flash_ticks=0;
+}
+
+void Race::fire_plasma() {
   auto& s=state_;
   const auto& track=active_track();
-  s.fire_cooldown=pulse_cooldown_ticks;
-  s.beam_ticks=9;
-  s.beam_lateral_mm=s.lateral_mm;
-  s.beam_end_mm=std::min(track.length_mm(),s.distance_mm+pulse_range_mm);
-  s.beam_hit=false;
+  const int start=std::min(track.length_mm(),s.distance_mm+plasma_muzzle_mm);
+  const int remaining=std::min(plasma_range_mm-plasma_muzzle_mm,track.length_mm()-start);
+  if(remaining<=0) { return; }
+  auto slot=std::find_if(s.plasma.begin(),s.plasma.end(),[](const PlasmaBolt& bolt) {
+    return bolt.remaining_mm==0;
+  });
+  if(slot==s.plasma.end()) { return; }
+  *slot={s.route_id,start,start,s.lateral_mm,remaining};
+  s.fire_cooldown=plasma_cooldown_ticks;
+  s.muzzle_flash_ticks=4;
   ++s.shots;
-  const int fixed_hit=pulse_target(track,s,feature_offset());
-  const auto contact=course_ ? pulse_contact(course_->route(s.route_id),s) :
-    (fixed_hit<0 ? PulseContact{} : PulseContact{ContactKind::feature,fixed_hit,
-      track.features()[static_cast<std::size_t>(fixed_hit)].distance_mm});
-  if (contact.kind==ContactKind::none) { return; }
-  s.beam_end_mm=contact.distance_mm;
-  if (contact.kind==ContactKind::traffic) { return; } // blocks the pulse but cannot be damaged
-  int points=0;
-  if (contact.kind==ContactKind::hostile) {
-    const auto& route=course_->route(s.route_id);
-    const auto index=static_cast<std::size_t>(contact.index);
-    s.vehicles[static_cast<std::size_t>(route.vehicle_offset)+index].phase=VehiclePhase::destroyed;
-    points=route.vehicles[index].points;
-  } else {
-    const auto& item=track.features()[static_cast<std::size_t>(contact.index)];
-    mark_destroyed(feature_offset()+contact.index);
-    points=item.points;
+}
+
+void Race::advance_plasma() {
+  auto& s=state_;
+  const auto& track=active_track();
+  const auto* route=course_ ? &course_->route(s.route_id) : nullptr;
+  for(auto& bolt:s.plasma) {
+    if(bolt.remaining_mm==0) { continue; }
+    const int start=bolt.distance_mm;
+    const int travel=std::min(plasma_speed_mm_per_tick,bolt.remaining_mm);
+    const int end=start+travel;
+    // Select the earliest swept intersection, comparing integer time fractions.
+    ContactKind kind=ContactKind::none;
+    int hit_index=-1,hit_num=1,hit_den=1;
+    const auto consider=[&](ContactKind candidate,int index,int num,int den) {
+      if(kind==ContactKind::none ||
+          static_cast<std::int64_t>(num)*hit_den<static_cast<std::int64_t>(hit_num)*den) {
+        kind=candidate;hit_index=index;hit_num=num;hit_den=den;
+      }
+    };
+    int index=0;
+    for(const auto& item:track.features()) {
+      const int id=feature_offset()+index;
+      if(item.distance_mm>end) { break; }
+      if(item.distance_mm>=start && item.kind!=FeatureKind::boost && item.kind!=FeatureKind::repair &&
+         !s.feature_destroyed(id) &&
+         std::abs(track.lateral_delta(bolt.lateral_mm,item.lateral_mm,item.distance_mm))<=
+           item.half_width_mm+plasma_radius_mm) {
+        consider(ContactKind::feature,index,item.distance_mm-start,travel);
+      }
+      ++index;
+    }
+    if(route) {
+      for(std::size_t i=0;i<route->vehicles.size();++i) {
+        const auto& spec=route->vehicles[i];
+        const auto& actor=s.vehicles[static_cast<std::size_t>(route->vehicle_offset)+i];
+        if(actor.phase!=VehiclePhase::active) { continue; }
+        const int before=actor.previous_distance_mm-start,after=actor.distance_mm-end;
+        if(before<0 || after>0) { continue; }
+        const int den=std::max(1,before-after);
+        const int at=start+travel*before/den;
+        const int actor_x=actor.previous_lateral_mm+
+          (actor.lateral_mm-actor.previous_lateral_mm)*before/den;
+        if(std::abs(track.lateral_delta(bolt.lateral_mm,actor_x,at))>spec.half_width_mm+plasma_radius_mm) {
+          continue;
+        }
+        // Traffic wins exact ties, preventing a shot from passing through it.
+        const auto candidate=spec.kind==VehicleKind::traffic ? ContactKind::traffic : ContactKind::hostile;
+        if(candidate==ContactKind::traffic && kind!=ContactKind::none &&
+           static_cast<std::int64_t>(before)*hit_den==static_cast<std::int64_t>(hit_num)*den) {
+          kind=candidate;hit_index=static_cast<int>(i);hit_num=before;hit_den=den;
+        } else { consider(candidate,static_cast<int>(i),before,den); }
+      }
+    }
+    if(kind!=ContactKind::none) {
+      const int at=start+travel*hit_num/hit_den;
+      const int lateral=track.enclosed(at) ? track.wrap_lateral(bolt.lateral_mm,at) : bolt.lateral_mm;
+      emit(EffectKind::plasma_impact,at,lateral);
+      bolt={};
+      if(kind==ContactKind::traffic) { continue; }
+      int points=0;
+      if(kind==ContactKind::hostile) {
+        const auto i=static_cast<std::size_t>(hit_index);
+        s.vehicles[static_cast<std::size_t>(route->vehicle_offset)+i].phase=VehiclePhase::destroyed;
+        points=route->vehicles[i].points;
+      } else {
+        const auto& item=track.features()[static_cast<std::size_t>(hit_index)];
+        mark_destroyed(feature_offset()+hit_index);
+        points=item.points;
+      }
+      ++s.hits;
+      ++s.destroyed;
+      s.combo=std::min(5,s.combo+1);
+      s.combo_ticks=tick_rate*4;
+      s.score+=points*s.combo;
+      continue;
+    }
+    bolt.previous_distance_mm=start;
+    bolt.distance_mm=end;
+    bolt.remaining_mm-=travel;
+    if(track.enclosed(end)) { bolt.lateral_mm=track.wrap_lateral(bolt.lateral_mm,end); }
+    else if(std::abs(bolt.lateral_mm)>track.half_width_mm(end)) { bolt={}; }
+    if(bolt.remaining_mm==0) { bolt={}; }
   }
-  s.beam_hit=true;
-  emit(EffectKind::blast,s.beam_end_mm,s.beam_lateral_mm);
-  ++s.hits;
-  ++s.destroyed;
-  s.combo=std::min(5,s.combo+1);
-  s.combo_ticks=tick_rate*4;
-  s.score+=points*s.combo;
 }
 
 void Race::refresh_tube_grip() {
@@ -608,8 +677,9 @@ void Race::step(Input input) {
   if (s.phase==Phase::wrecked) { return; }
   if (s.combo_ticks>0 && --s.combo_ticks==0) { s.combo=0; }
   if (s.fire_cooldown>0) { --s.fire_cooldown; }
-  if (s.beam_ticks>0) { --s.beam_ticks; }
-  if (input.fire && s.fire_cooldown==0) { fire_pulse(); }
+  if (s.muzzle_flash_ticks>0) { --s.muzzle_flash_ticks; }
+  advance_plasma();
+  if (input.fire && s.fire_cooldown==0) { fire_plasma(); }
   const int limit = s.boost_ticks > 0 ? boosted_limit : normal_limit;
   if (input.brake) {
     s.speed_mm_per_tick = std::max(100, s.speed_mm_per_tick - 15);
@@ -649,20 +719,20 @@ void Race::step(Input input) {
       s.route_id=next;
       s.distance_mm=0;
       s.tube_grip=false;
-      s.beam_ticks=0;
+      clear_plasma();
       const int edge=child.track.half_width_mm(0)-vehicle_half_width;
       s.lateral_mm=std::clamp(s.lateral_mm-child.offset_mm,-edge,edge);
       if (travel>first) { traverse(travel-first,lateral-first_lateral); }
     } else {
       s.phase=Phase::finished;
-      s.beam_ticks=0;
+      clear_plasma();
       s.score+=500;
     }
   }
   // Crossing a gate or finish on the last tick is valid.
   if (s.phase==Phase::racing && s.timed && s.remaining_ticks<=0) {
     s.phase=Phase::timed_out;
-    s.beam_ticks=0;
+    clear_plasma();
   }
 }
 
@@ -773,10 +843,12 @@ std::uint64_t fingerprint(const State& s) {
   add(static_cast<std::uint64_t>(s.hits));
   add(static_cast<std::uint64_t>(s.destroyed));
   add(static_cast<std::uint64_t>(s.fire_cooldown));
-  add(static_cast<std::uint64_t>(s.beam_ticks));
-  add(static_cast<std::uint64_t>(s.beam_end_mm));
-  add(static_cast<std::uint64_t>(s.beam_lateral_mm));
-  add(static_cast<std::uint64_t>(s.beam_hit));
+  add(static_cast<std::uint64_t>(s.muzzle_flash_ticks));
+  for(const auto& bolt:s.plasma) {
+    for(const int value:{bolt.route_id,bolt.distance_mm,bolt.previous_distance_mm,bolt.lateral_mm,bolt.remaining_mm}) {
+      add(static_cast<std::uint64_t>(value));
+    }
+  }
   for (const auto word:s.destroyed_features) { add(word); }
   for (const int value:{s.shield,s.hull,s.repairs,s.traffic_impacts,s.hostile_hits,s.damage_flash}) {
     add(static_cast<std::uint64_t>(value));
@@ -818,7 +890,7 @@ RenderPosition interpolate(const Course& course,const State& previous,const Stat
     return {current.route_id,std::lerp(static_cast<double>(previous.distance_mm),
                                       static_cast<double>(current.distance_mm),alpha),
             static_cast<double>(previous.lateral_mm)+alpha*static_cast<double>(
-                track.lateral_delta(previous.lateral_mm,current.lateral_mm,current.distance_mm))};
+                track.lateral_delta(previous.lateral_mm,current.lateral_mm,current.distance_mm)),alpha};
   }
   const auto& old=course.route(previous.route_id);
   const auto& next=course.route(current.route_id);
@@ -827,10 +899,10 @@ RenderPosition interpolate(const Course& course,const State& previous,const Stat
   const double lateral=std::lerp(static_cast<double>(previous.lateral_mm),
                                 static_cast<double>(current.lateral_mm+next.offset_mm),alpha);
   if (distance<static_cast<double>(next.start_mm)) {
-    return {previous.route_id,distance-static_cast<double>(old.start_mm),lateral};
+    return {previous.route_id,distance-static_cast<double>(old.start_mm),lateral,alpha};
   }
   return {current.route_id,distance-static_cast<double>(next.start_mm),
-          lateral-static_cast<double>(next.offset_mm)};
+          lateral-static_cast<double>(next.offset_mm),alpha};
 }
 
 }
