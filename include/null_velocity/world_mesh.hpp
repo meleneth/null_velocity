@@ -15,6 +15,9 @@ struct MeshStream {
   std::vector<parallax::Vertex> vertices;
   std::vector<std::uint32_t> indices;
   void polygon(WorldColor color,std::initializer_list<simulation::Vec3> points);
+  // Stitch independently tessellated cross-sections without T-junctions.
+  void strip(WorldColor color,const simulation::Frame& a,const simulation::Frame& b,
+             double left_a,double right_a,double left_b,double right_b,double height=0.0);
   [[nodiscard]] parallax::MeshData data() const {return {vertices,indices};}
 };
 enum class Surface {road,vehicle};

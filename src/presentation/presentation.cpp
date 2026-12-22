@@ -61,19 +61,11 @@ void polygon(MeshBatch& batch,const Camera&,Color color,std::initializer_list<Ve
   batch.polygon(color,world);
 }
 
-void strip_v(MeshBatch& batch,const Camera& camera,Color color,
+void strip_v(MeshBatch& batch,const Camera&,Color color,
              const simulation::Frame& a,const simulation::Frame& b,
              double left_a,double right_a,double left_b,double right_b,double height=0.0) {
-  const double span=std::max(a.sweep_radians*(right_a-left_a)/a.width_m,
-                             b.sweep_radians*(right_b-left_b)/b.width_m);
-  const int count=std::max(1,static_cast<int>(std::ceil(span/0.25)));
-  for(int i=0;i<count;++i) {
-    const double t=static_cast<double>(i)/count;
-    const double u=static_cast<double>(i+1)/count;
-    polygon(batch,camera,color,{a.surface(std::lerp(left_a,right_a,t),height),
-      a.surface(std::lerp(left_a,right_a,u),height),b.surface(std::lerp(left_b,right_b,u),height),
-      b.surface(std::lerp(left_b,right_b,t),height)});
-  }
+  (batch.surface==Surface::road?batch.road:batch.vehicle).strip(
+    color,a,b,left_a,right_a,left_b,right_b,height);
 }
 void strip(MeshBatch& batch,const Camera& camera,Color color,
            const simulation::Frame& a,const simulation::Frame& b,
