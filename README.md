@@ -6,21 +6,39 @@ Repository and executable: `null_velocity`.
 
 **Status:** native vertical slice — Glass Relay, an original banked causeway with enclosed traversal and two successive physical forks leading to four alternate finishes (6.15–7.09 km), analog gamepad steering, braking, plasma combat, moving traffic and hostile craft, shield/hull damage and arcade scoring.
 
-## Bootstrap
+## Fresh-clone build
 
-From a fresh clone, with Git configured and Feral installed or available from its source checkout:
+All native source and generated build infrastructure are already checked in.
+Install CMake 3.24+, a C++20 compiler, Git, Ruby (for track/asset DSLs), Vulkan
+development packages, glslangValidator, LLVM and the SDL Linux build
+prerequisites listed in the Dockerfile. No Feral, Cast or DAST gem is needed.
 
 ```sh
-git clone https://github.com/meleneth/null_velocity.git
-cd null_velocity
-FERAL_HOME=/absolute/path/to/feral bash bootstrap.sh
+cmake -S . -B build/native -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/native
+ctest --test-dir build/native --output-on-failure
+./build/native/null_velocity
 ```
 
-If `feral` is already an executable on PATH, omit `FERAL_HOME`. For source checkout setup, see [Feral](https://github.com/meleneth/feral).
+Alternatively build and test inside the checked-in Debian Docker environment:
+```sh
+docker build -t null-velocity .
+docker run --rm null-velocity
+```
 
-The script creates the C++ foundation in an isolated temporary Git repository, installs the selected Feral capabilities, then merges the generated history into the clean project checkout. The existing README and script survive. No push or remote CI execution is requested. Repeat after a successful bootstrap is a no-op.
+### Optional Feral lifecycle
 
-The generated project uses CMake and C++20 and does not require Feral at build time. Debian Trixie Docker tooling and GitLab CI are generated; there are no GitHub Actions. The bootstrap scaffold is now extended with native gameplay.
+```sh
+feral build --configuration debug
+feral test --configuration debug
+feral run --configuration debug
+```
+
+The historical `bootstrap.sh` is for generating the original foundation
+from an empty initial checkout, not building this game. It is a no-op in a
+developed checkout. Android is not ported; Windows cross-compilation requires
+platform validation of the game's Vulkan, Manyfold and renderer dependencies.
+The native CMake build remains authoritative.
 
 ## Running the prototype
 
